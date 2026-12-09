@@ -1,0 +1,95 @@
+---
+title: Libc emulation for Go ABI functions
+description: How the nyancc/libc.h header makes blocking POSIX calls in go_abi functions park the goroutine instead of holding an OS thread, and how to allow or deny functions.
+---
+
+<Callout type="warn" title="Experimental">
+The emulation is part of the Go ABI path. It works in programs that a Go program compiles and runs in process (`CompileProgram`), on Linux arm64, amd64 and 386. `-o`, `-c`, `-emit-object`, `-emit-go-asm`, `-emit-syso` and freestanding executables refuse a unit that uses it.
+</Callout>
+
+A [`[[nyancc::go_abi]]` function](../go/go-abi.mdx) runs on a goroutine stack under Go's scheduler. Calling the C library from it is a native call: `read` on an empty pipe holds the OS thread, and `Program.Close` waits for it. `errno` also pins the goroutine to its thread.
+
+`<nyancc/libc.h>` turns on an emulation. The POSIX functions it lists are implemented in Go on the netpoller and timers, so a blocking call parks the goroutine, `errno` belongs to the goroutine, and `Close` ends every wait.
+
+```c
+#include <nyancc/libc.h>
+#include <errno.h>
+#include <unistd.h>                /* glibc's, or your own prototypes: the header declares nothing */
+
+static char buf[4096];             /* C memory: static, malloc or __nyancc_alloca */
+
+[[nyancc::go_abi]] long pump(int in, int out) {
+    long total = 0;
+    for (;;) {
+        long n = read(in, buf, sizeof buf);       /* parks the goroutine while the pipe is empty */
+        if (n < 0) return errno == EINTR && go_shutdown() ? total : -1;   /* EINTR: the program is closing */
+        if (n == 0) return total;
+        if (write(out, buf, n) != n) return -1;
+        total += n;
+    }
+}
+```
+
+## Rules
+
+- **Opt in per translation unit.** Including `<nyancc/libc.h>` (which includes `<nyancc/go.h>`, `<stdio.h>`, `<stdlib.h>` and `<stdarg.h>`), or compiling with `-fgo-libc` (an implicit include before line 1 of every unit; key `f: {go-libc: true}` in a [configuration file](../guides/configuration-files.mdx)), turns the emulation on for the `go_abi` functions of that unit. Units without the header and plain C functions call the C library natively, as before. `#include <unistd.h>` still means glibc's header.
+- **Calls are decided by name.** In a `go_abi` function of an emulating unit, a call of a library function that no unit of the program defines is one of: an emulated function (redirected to Go), a native-ok function (memory and string functions, `abs`, `malloc`, `calloc`, `realloc`, `free`, `aligned_alloc`; left native), or a compile error naming the function. Taking the address of such a function is an error too. To use any other library function, call it from a plain C function and call that from the `go_abi` function.
+- **Pointer arguments are C memory** (a static or global object, `malloc`, `__nyancc_alloca`). The address of an automatic object is refused, as for any Go call-out, because the goroutine stack can move while the call waits: `char b[64]; read(fd, b, 64)` is a compile error naming `b`.
+- **`errno` is per goroutine.** In an emulating unit's `go_abi` function, `errno` reads and writes the goroutine's own value and needs no thread pin. A failed call stores the error number there and returns -1 (or NULL, or `MAP_FAILED`); a successful call leaves it alone. A plain C function sets the thread's `errno`, which the `go_abi` function does not see. Every job started by `GO` begins with `errno` 0.
+- **Close.** A call that would wait returns -1 with `EINTR` once `Program.Close` has begun, and `go_shutdown()` is then true. The goroutine must return so that `Close` can finish. `sleep` returns the unslept seconds, `nanosleep` fills `rem`, and a `write` that already moved data returns the count.
+
+## Functions
+
+| Header | Functions |
+|---|---|
+| `<unistd.h>` | `read`, `write`, `pread`, `pwrite`, `close`, `lseek`, `pipe`, `pipe2`, `dup`, `dup2`, `dup3`, `isatty`, `ftruncate`, `fsync`, `getpid`, `getppid`, `getuid`, `geteuid`, `getgid`, `getegid`, `sysconf`, `gethostname`, `sleep`, `usleep`, `unlink`, `rmdir`, `chdir`, `fchdir`, `getcwd`, `access`, `_exit`, `link`, `symlink`, `readlink`, `truncate` |
+| `<fcntl.h>` | `open`, `fcntl` |
+| `<sys/uio.h>` | `readv`, `writev`, `preadv`, `pwritev` |
+| `<sys/stat.h>` | `stat`, `lstat`, `fstat` (not on 386), `mkdir`, `chmod`, `fchmod`, `umask` |
+| `<dirent.h>` | `opendir`, `fdopendir`, `readdir`, `rewinddir`, `closedir`, `dirfd` (not on 386) |
+| `<time.h>`, `<sys/time.h>` | `nanosleep`, `clock_gettime`, `gettimeofday`, `time` |
+| `<poll.h>`, `<sys/select.h>` | `poll`, `select` (descriptors below 1,024) |
+| `<sys/wait.h>` | `waitpid`, `wait` |
+| `<sys/mman.h>` | `mmap`, `munmap`, `mprotect` |
+| `<sys/socket.h>` | `socket`, `socketpair`, `bind`, `listen`, `accept`, `accept4`, `connect`, `send`, `recv`, `sendto`, `recvfrom`, `shutdown`, `getsockopt`, `setsockopt`, `getsockname`, `getpeername` |
+| `<stdio.h>` | `fopen`, `fdopen`, `fclose`, `fflush`, `setvbuf`, `setbuf`, `fread`, `fwrite`, `fputs`, `puts`, `fputc`, `putc`, `putchar`, `fgetc`, `getc`, `getchar`, `ungetc`, `fgets`, `getline`, `getdelim`, `feof`, `ferror`, `clearerr`, `fileno`, `fseek`, `ftell`, `rewind`, `rename`, `tmpfile`, `freopen`, `printf`, `fprintf`, `dprintf`, `snprintf`, `sprintf`, `vprintf`, `vfprintf`, `vdprintf`, `vsnprintf`, `vsprintf` |
+| `<string.h>`, `<stdio.h>` | `strerror`, `strerror_r` (the GNU form), `perror` |
+| `<stdlib.h>` | `getenv` |
+
+Reading and writing on pipes, sockets, terminals and other devices, `sleep`, `usleep`, `nanosleep`, `poll`, `select`, `waitpid`, `wait`, `accept`, `connect`, `send`, `recv` and every stdio call that moves data wait cooperatively. They ask `poll(2)` whether the call would wait and park the goroutine only then. A descriptor in `O_NONBLOCK` mode gets plain system calls. `open` of a FIFO and a read that races another process for the same data are not cooperative.
+
+Not provided (a compile error naming the function): `sendmsg`, `recvmsg`, `getaddrinfo`, `ioctl`, `fork`, `exec`, `system`, `scanf`, `telldir`, `seekdir`, `readdir_r`, `strtol` and the other conversions that set `errno`, the math functions and the signal-mask functions. On 386 also `stat`, `fstat`, `lstat` and the directory functions.
+
+### stdio
+
+A stream is a Go object with its own buffers, but the `FILE *` is a real glibc `FILE`. `stdin`, `stdout` and `stderr` are glibc's own, so a pointer can be stored, compared and passed on. Only the emulated functions use the emulation's buffers: do not use both on one stream.
+
+`stdout` is line buffered on a terminal and fully buffered (4,096 bytes) otherwise, `stderr` is unbuffered, and files are fully buffered. Output is written by `fflush`, `fclose`, a full buffer, a newline on a line-buffered stream, and at `Program.Close`; not at `_exit`.
+
+Formatting is glibc's, byte for byte. A `printf` call costs a `malloc`, two formatting passes and a copy. A call may have about six arguments after the format on arm64 when floating-point values are among them.
+
+## User lists: allow and deny
+
+Two repeatable lists adjust the decision by name. They apply to every emulating unit of the program.
+
+| Option | Configuration key | Effect |
+|---|---|---|
+| `-fgo-libc-allow=ENTRY[,ENTRY...]`, `-fgo-libc-allow-list=FILE` | `f.go-libc-allow`, `f.go-libc-allow-list` | The function may be called natively from `go_abi` code: it joins the native-ok set. |
+| `-fgo-libc-deny=ENTRY[,ENTRY...]`, `-fgo-libc-deny-list=FILE` | `f.go-libc-deny`, `f.go-libc-deny-list` | A call or address of the function from `go_abi` code is a compile error, even if the function is emulated or allowed. |
+
+```sh
+nyancc -fgo-libc -fgo-libc-allow=strtol -fgo-libc-deny='/exec.*/' prog.c
+```
+
+An entry is a C identifier (an exact name) or `/REGEXP/`, a regular expression in Go's RE2 syntax matched against the whole function name: `/str.*/` matches `strtol`, and `/tol/` matches nothing. In the option, the value is split at commas, except that a value that begins and ends with `/` is one regular expression. A list file has one entry per line, `#` starts a comment, blank lines are ignored, and it is at most 1 MiB. Lists accumulate over the command line and configuration files.
+
+The order of precedence is deny, then emulation, then allow:
+
+- A denied name is refused whatever else would decide it.
+- An emulated name is still redirected to Go; allowing it changes nothing.
+- An allowed name that is not emulated is left native. This is how a function outside the emulation (such as `strtol`) is called, on your word that it does not block the OS thread and does not depend on the thread's `errno`.
+- The same entry on both lists is an error: `"f" is on both -fgo-libc-allow and -fgo-libc-deny`.
+
+A refused call is a compile error that names the function and the list, for example `go_abi function "f": call of "strtol": refused by the deny list -fgo-libc-deny (/str.*/)`. An entry that matches no function called by a `go_abi` function of an emulating unit gets the warning `go-libc-unmatched` (silence it with `-Wno-go-libc-unmatched`, or make it an error with `-Werror=go-libc-unmatched`), so a typo cannot pass for a policy.
+
+In Go, the lists are `Config.GoLibcAllow` and `Config.GoLibcDeny`.

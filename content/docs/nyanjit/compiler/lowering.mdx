@@ -1,0 +1,174 @@
+---
+title: Lowering, reports and binding
+description: Lower a program once, inspect the result, and bind its template into executable memory.
+---
+
+`compile.Lower` is where selection, register allocation and layout happen. It returns a `*compile.Unit`, from which you take a report, a listing and a template. Binding the template gives you running code.
+
+```go
+func Lower(t compile.Target, program ir.Input, f compile.Func) (*compile.Unit, error)
+```
+
+`program` is an `ir.Input`: a `*ir.SealedProgram` (what `Finish` returns) or a raw `*ir.Program`. A sealed program was validated once and is not validated again, so prefer it when you lower the same program repeatedly. A raw program is copied and validated on every call. See [sealed programs](./sealed-programs.mdx).
+
+Lowering encodes no bytes and registers nothing with the Go runtime. A Unit never owns executable memory, so you can drop it without any cleanup.
+
+## The steps
+
+```go
+target, err := compile.NewTarget(compile.TargetSpec{}) // share this between goroutines
+if err != nil {
+	return err
+}
+unit, err := compile.Lower(target, program, compile.Func{ABI: abi.C})
+if err != nil {
+	return err
+}
+report := unit.Report()          // registers, stack, clobbers, CPU needs; no encoding
+listing, err := unit.Listing()   // the exact instructions and offsets the template encodes
+if err != nil {
+	return err
+}
+template, err := unit.Template() // *execution.Template, encoded on first request
+if err != nil {
+	return err
+}
+code, err := template.Bind(nil)  // a new executable mapping; bind as often as you like
+if err != nil {
+	return err
+}
+defer code.Close()
+```
+
+All of a Unit's outputs are lazy and safe to request concurrently. `Template` encodes once and returns the same template and the same error afterwards.
+
+## Inspecting the report
+
+`Unit.Report()` returns an `abi.Report`, a read-only view of the resources and effects of the lowered function. Nothing is copied until you ask: getters that return slices return your own copy, and `Snapshot()` returns every field as an `abi.EmissionReport`. A unit and its template share one report.
+
+For a function that sums `0..n-1` on linux/arm64 (the loop header is padded to 16 bytes by default, which accounts for 8 of the 44 bytes):
+
+```text
+arch arm64 abi 0 cpu {armv8.0-a [fp lse neon pmull sve sve2]}
+code 44 workspace 0 stack 0 callstack 0
+args [X0] results [X0]
+clobbered [X0 X14 X15 X16 X17] [] [] true
+```
+
+The main getters:
+
+| Getter | Tells you |
+| --- | --- |
+| `Architecture()`, `ABI()`, `GoManaged()` | What the code was generated for. |
+| `CPU()` | The resolved CPU profile the code requires. Check it against the machine that will run the code. |
+| `Signature()` | The entry's parameter and result words. |
+| `ArgumentRegisters()`, `ResultRegisters()`, `ArgumentLocations()`, `ResultLocations()` | Where each word travels. |
+| `ClobberedRegisters()`, `ClobberedFPRegisters()`, `ClobberedSpecialRegisters()`, `FlagsClobbered()`, `FPStatusModified()` | What the body overwrites. Writes made by the `Code.Call` trampoline are excluded. |
+| `ExplicitMemoryReads()`, `ExplicitMemoryWrites()`, `MayReadMemory()`, `MayWriteMemory()` | Memory effects. |
+| `HasFunctionCalls()`, `HasSystemCalls()` | Whether the body calls out. |
+| `CodeBytes()` | Length of the body, excluding any mapping padding. |
+| `StackBytes()`, `CallStackBytes()`, `WorkspaceBytes()`, `WorkspaceAlignment()`, `SpillStorage()` | Frame, outgoing-call and workspace use. |
+| `VectorOperations()` | How each vector operation was lowered: native, expanded, split or scalarized. |
+| `LoweringStats()` | Counters from instruction selection and allocation. |
+
+The report describes actual code, not the worst case allowed by the ABI: selecting an entry ABI does not mean every callee-saved register is saved.
+
+<Callout type="info" title="Byte identity">
+Reports and code are exact for a given tier, but the two [tiers](./tiers.mdx) do not promise byte-identical output. Compare reports only within one tier.
+</Callout>
+
+## Streams
+
+`compile.NewStream(target, f)` lowers a function as its front end produces it, one `*ir.Segment` (a terminated block) at a time, so no whole-program IR exists. A Builder from `nyanjit.NewBuilderFor` drives a Stream for you. Raw-IR front ends can drive one directly:
+
+```go
+stream, err := compile.NewStream(target, compile.Func{ABI: abi.C})
+if err != nil {
+	return err
+}
+// feed each block, in layout order:
+//   err = stream.Segment(seg)
+unit, err := stream.Unit() // ends the function
+```
+
+- `builder.NewSegmentBuilder(stream.Segment)` is a Builder that emits segments; call `End` before requesting the Stream's `Unit`.
+- Segment storage may be reused after `Segment` returns. The compiler keeps neither the segment nor its buffers.
+- Errors are sticky: after the first, every later call returns it.
+- `Unit` consumes the Stream; a second call returns `ErrInvalidFunction`. A Stream is not safe for concurrent use.
+- The first segment carries the function's `ParameterTypes` and its entry `Signature`; a later segment that lists either is invalid.
+
+How much a Stream checks depends on the tier. A `TierOptimized` Stream checks every rule `ir.Seal` applies and keeps a compact copy of the function in case it must fall back to the SSA pipeline (see [tiers](./tiers.mdx#what-the-optimized-tier-adds)). A `TierBaseline` Stream checks only what the baseline engine relies on, unless `Func.CheckSegments` is set; then it checks every rule as segments arrive, at 1.02 to 1.5 times its compile time, and rejects what `Seal` would. A front end whose segments may break the rules, for example one fed by end users, should set `CheckSegments` or seal the program and call `Lower`. Builders always produce valid segments.
+
+## Binding
+
+`Template.Bind(symbols)` links symbol relocations, maps the code and returns a `*execution.Code`. Each call creates an independent mapping, and no selection or allocation runs again.
+
+```go
+code, err := template.Bind(execution.Symbols{"puts": addr})
+```
+
+| Method | Use |
+| --- | --- |
+| `Bind(symbols)` | A new mapping of its own. |
+| `BindIn(arena, symbols)` | Bind into whole pages of an [arena](#arenas). |
+| `Bytes(symbols)` | Linked bytes when no mapping address is needed, for example to write a file. |
+| `LinkAt(symbols, base)` | Linked bytes for a known load address. |
+| `Relocations()` | The unresolved symbol and code-base records. |
+| `Report()` | The report, as `Unit.Report` returns it. |
+
+On 386, floating-point literals and the address of an embedded table refer to the code's own address. `Bytes` then returns `compile.ErrCodeBaseRequired`; use `Bind` (which links for the mapping) or `LinkAt`.
+
+`Unit.Template` returns `ErrUnsupported` or `ErrCPUUnsupported` for a unit whose architecture or CPU profile this host cannot run, except for `ContextExternal` units, which encode for any target. `Bind` refuses a `ContextExternal` template with `ErrExternalCallOnly`, or with `execution.ErrInvalidCodeOptions` when the template has [direct branch relocations](./symbols-and-errors.mdx#direct-calls-in-object-code). Callable templates also enforce stack limits: a `ContextNative` frame above 640 bytes (240 on 386) returns `ErrBackendLimit`, although the optimized tier first tries the SSA pipeline when its frame fits (see [tiers](./tiers.mdx#what-the-optimized-tier-adds)).
+
+### Calling the code
+
+A bound `Code` offers several ways to run it:
+
+- `code.Call(args...)` and `code.CallPair(args...)` take raw native words and return one or two result words. They work for every entry kind. Pass logical Go values through `execution.Words(...)` so pointer targets stay reachable.
+- `code.Func(&f)` fills a function variable with a checked, typed entry for Go-ABI code.
+- `code.LeafFunc(&f)` is the same for leaf functions without the permanent mapping.
+- `code.CallResults(results, args...)` collects several result words.
+- `code.Call1` to `code.Call4` take one to four words as parameters instead of a slice, so they allocate nothing. `code.Callee()` returns a handle that skips the per-call admission, for hot or concurrent calls on one entry.
+
+[Calling generated code from Go](../calling-from-go.mdx) explains the rules for each.
+
+### Arenas
+
+An `execution.Arena` keeps related functions in one address range, which is useful when generated functions call each other directly or when you bind many small functions:
+
+```go
+arena, err := execution.NewArena(1 << 20) // reserves address space; commits nothing
+if err != nil {
+	return err
+}
+defer arena.Close()
+
+codes, err := arena.BindAll(templates, symbols) // one write-to-execute transition
+if err != nil {
+	return err
+}
+```
+
+`template.BindIn(arena, symbols)` binds one template into whole pages of the arena. `BindAll` packs several templates into one run of pages with a single write-to-execute transition, and neighbouring `Code`s share boundary pages. No page is ever writable and executable at once. Free pages are inaccessible and commit no memory. A full arena returns `execution.ErrArenaFull`.
+
+When templates arrive over time and need not run until later, an `execution.Batch` queues them and binds them together: `batch := execution.NewBatch()`, `batch.Add(template, symbols)` links and queues one, and `batch.Flush(arena)` binds everything queued with one write-to-execute transition, as `BindAll` would, and returns the `Code`s in `Add` order. `Len` and `Size` tell you when to flush, and `Discard` drops the queue. A `Batch` is not safe for concurrent use. Code in different flushes never shares pages.
+
+Closing a `Code` returns its pages; a page is released when the last `Code` on it is closed. `arena.Close()` stops new bindings and releases the range once the last `Code` in it is closed.
+
+## Lifetime and Close
+
+- `code.Close()` stops new calls and is safe to call more than once. A call already running, and any `Callee` not yet released, keeps the mapping until it returns or is released, and `Close` never waits for callbacks. After `Close`, `Call` returns `execution.ErrClosed`.
+- `code.Func` permanently retains the mapping, so a function value you obtained stays callable after `Close`. New calls through the closed `Code` fail. `LeafFunc` instead returns a lease: the mapping is reclaimed once the `Code` is closed and the lease is collected. Keep the lease reachable for as long as the function can run (`runtime.KeepAlive(lease)`).
+- Code bound from a `ContextGoManaged` template stays registered with the Go runtime for the life of the process, because the runtime cannot unregister generated code. `Close` does not return it. At most `goregister.MaxRegisteredFunctions` (4096) registrations are allowed per process, and `goregister.ErrRegistrationLimit` reports exhaustion and `goregister.RegisteredFunctions()` returns the count used and the limit. Bind such code once and reuse it; `execution.BindGroup` binds several functions as one mapping and one registration, and lets them call each other.
+- A program may carry finalizers that release host resources its code reaches through compiled-in addresses, such as memory pinned for a `ValueCell`. All codes bound from one sealed program share one count; the resources are released when the last of them is closed and its calls have returned. `Bytes` and `LinkAt` take no share, so keep the program (and its resources) alive while those bytes may run.
+- A Unit, Template and sealed program own no mapping. Dropping them does not affect a bound `Code`.
+
+Build with `-tags nyanjit_no_goregister` to exclude the Go runtime registration entirely. Binding Go-managed code then returns `compile.ErrUnsupported`. See [Calling Go](../builder/calling-go.mdx) for the contexts that need it.
+
+## One-shot compile
+
+`nyanjit.Compile(program, spec, f)` is `NewTarget`, `Lower`, `Template` and `Bind(nil)` in one call, using the shared Target for `spec`. It cannot bind symbols, so a program that uses `Symbol` values must go through `Lower` and `Bind`, or supply `Func.Constants`. See [symbols](./symbols-and-errors.mdx#symbols).
+
+## Fragments
+
+`compile.Emitter` lays out straight-line Builder fragments in sequence and resolves labels between them, then returns linked bytes (`Emit`) or a listing (`EmitAssembly`). It is for front ends that compose a function from independently built pieces. `Emit` requires the host architecture, accepts `ContextNative` and `ContextGoManaged` only, and takes no `Constants`.

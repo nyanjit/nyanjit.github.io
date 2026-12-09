@@ -1,0 +1,143 @@
+---
+title: .syso packages
+description: Compile C to a Go package with -emit-syso, so that a program with libc, structures by value and variadic functions builds with go build and no cgo.
+---
+
+`nyancc -emit-syso PKG DIR` compiles C sources to a Linux ELF object and wraps it, with typed Go bindings, in a new Go package directory. The package contains `.syso` object files that Go's linker links directly, so `go build` needs no C compiler. The packaging is done by [Bao](https://github.com/moriyoshi/bao), which NyanCC embeds.
+
+Use it when the C side is more than a few leaf functions: it can call any C library function, use threads and thread-local storage, take and return structures by value, and accept variadic calls.
+
+## A worked example
+
+```c title="rec.c"
+#include <stdio.h>
+#include <stdint.h>
+
+typedef struct { double x, y; } point;
+
+static int calls;
+
+extern "Go" double Length2(point p) {
+    calls++;
+    return p.x * p.x + p.y * p.y;
+}
+
+extern "Go" int Count(void) { return calls; }
+
+extern "Go" int Say(const char *msg, int n) {
+    int r = printf("%s %d\n", msg, n);
+    fflush(stdout);
+    return r;
+}
+```
+
+```sh
+nyancc -emit-syso native ./native rec.c
+```
+
+The first argument is the Go package name; the second is the output directory, which must not exist yet. NyanCC creates it:
+
+```text
+native/
+  bindings_linux_arm64.go        Bao's runtime glue
+  bindings_linux_arm64.s
+  native_0_linux_arm64.syso      the object, translated for Go's linker
+  native_1_linux_arm64.syso
+  nyancc_entries_linux_arm64.go  the typed entries: Length2, Count, Say, NyanccStruct0
+  nyancc_runtime_cgo_linux_arm64.go
+  nyancc_runtime_nocgo_linux_arm64.go
+  symbols_linux_arm64.go
+  symbols_linux_arm64.s
+  bao-*.json, LICENSE-*.txt      manifests and licences
+```
+
+Commit the directory into your module and use it:
+
+```go title="main.go"
+package main
+
+import (
+    "fmt"
+    "unsafe"
+
+    "example.com/syso/native"
+)
+
+func main() {
+    fmt.Println(native.Length2(native.NyanccStruct0{X: 3, Y: 4}))
+    fmt.Println(native.Count())
+    msg := append([]byte("hello"), 0)
+    n := native.Say(uintptr(unsafe.Pointer(&msg[0])), 7)
+    fmt.Println("printed", n)
+}
+```
+
+```sh
+go get github.com/ebitengine/purego
+CGO_ENABLED=0 go run .
+```
+
+```text
+25
+1
+hello 7
+printed 8
+```
+
+Entry names are the C names with the first letter upper-cased (`Length2` stays, `mul_two` becomes `Mul_two`). They can also be set explicitly through the library API (`SysoOptions.Exports`).
+
+C's standard output is buffered by the C library and Go's exit does not run C's `atexit` handlers or flush `stdout`. In a real program, flush (`fflush(stdout)`) where the output matters, as the example does.
+
+## Building consumers
+
+| `CGO_ENABLED` | What to do |
+|---|---|
+| `0` | Nothing special. The package imports `github.com/ebitengine/purego` for the shared runtime bootstrap, so add that module to your `go.mod`. |
+| `1` | Build with `-ldflags=-linkmode=internal`. |
+
+## Signatures
+
+The Go type of each entry follows the C signature:
+
+- Integers, floating-point values and `bool` map as in [Go assembly](./go-assembly.mdx#type-mapping); pointers are `uintptr`.
+- A structure or union by value, in a fixed or variadic signature, becomes a generated type (`NyanccStruct0`). Its fields keep their order, with explicit `_ [n]byte` fields for padding that Go would not insert. A union, or a record with bit-fields or anonymous members, becomes a `[N]byte` carrier holding the C object representation. Compile-time assertions fail `go build` if the Go and C layouts ever differ (see [checking struct layouts](./go-assembly.mdx#checking-struct-layouts)).
+- `_Complex float` and `_Complex double` are `complex64` and `complex128`. `long double` is `[16]byte` and `_Complex long double` is `[32]byte`, holding the target's native format (x87 extended precision in the first 10 bytes on amd64, IEEE binary128 on arm64). On 386 they are `[12]byte` and `[24]byte`, each x87 value in 10 bytes plus padding. A complex value stores its real part first.
+- A `_BitInt(N)` is the Go integer type of the same storage width.
+- Variadic entries take a Go `...any` tail with `bool`, fixed-width integers, `uintptr`, `float32`, `float64`, `complex64`, `complex128`, the `long double` byte arrays and generated record carriers. Scalar arguments use C's default promotions.
+- Atomic members appear as by-value snapshots of the underlying values. To use a live atomic object, call a C function that uses the atomic operations.
+
+The Go frame for a structure call is pinned for the duration of the call (`runtime.Pinner`), so by-value arguments are safe.
+
+## What the C side may do
+
+- Call the C library: glibc is loaded as the image's dependency. Libraries beyond glibc's defaults can be added with `-linux-system-library NAME` (for example `-linux-system-library libm.so.6`); NyanCC adds `libatomic.so.1` by itself when the object uses atomic helpers.
+- Use threads and `thread_local`.
+- Use `atexit` and `at_quick_exit`. A call to `exit` or `quick_exit` runs the callbacks registered through libc.
+- Be freestanding: a freestanding source can use the bundled string and bit functions and `memalignment`; Bao still uses the target glibc sysroot to package the image.
+- Define the same C identifiers as another package: native definitions are namespaced by the output directory.
+- Use [clean-ups, `defer` and `try`](../language/cleanup-and-unwinding.mdx) and `setjmp` inside the C code.
+
+The package also exports helpers for the runtime: `FinalizeRuntime()` runs the native `fini` arrays once (stop native work and finalize caller TLS before calling), `TLSFinalizeCurrentThread()` frees the calling thread's TLS blocks (on the locked OS thread, after native teardown), and `TLSLiveBlocks()`, `TLSDestroyedBlocks()`, `TLSStatic()` report the TLS state.
+
+## Cross-target packages
+
+Without options NyanCC builds for the host architecture. A different architecture needs the target's glibc and libgcc:
+
+```sh
+nyancc -target amd64 -sysroot /path/to/amd64-sysroot -emit-syso native ./native rec.c
+```
+
+Without `-sysroot`, NyanCC stops with `cross translation to linux/amd64 requires -sysroot with target glibc/libgcc libraries`. `-ld LINKER` selects the linker for the producer step. For 386, `-sysroot` is an i386 glibc and libgcc sysroot. Records, `long double` and variadic entries work on 386 as on the other targets; pointers and `size_t` are 4-byte `uintptr` and `uint32`.
+
+Produce one package per architecture you ship. The file names carry `_linux_<arch>` suffixes, so a directory can hold both.
+
+## Limits
+
+- Linux amd64, arm64 and 386.
+- At least one `extern "Go"` definition is required: `syso output requires an extern "Go" definition or an explicit export`.
+- The output directory must not exist.
+- `[[nyancc::go_abi]]` functions and `<nyancc/go.h>` are refused: `.syso` bodies carry no Go runtime frame metadata. `getcontext` and the other context functions are errors for the same reason.
+- `-abi go` is refused: the native object always uses the C ABI.
+- The object has no `.eh_frame`: Bao repackages the sections for Go's linker and discards it, and the Go runtime does not read it.
+- A raise from a `try` cannot cross an `extern "Go"` entry into Go.
+- The generated source depends on the exact Bao version NyanCC is built with; regenerate packages when you update NyanCC.

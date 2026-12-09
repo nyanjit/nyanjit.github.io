@@ -1,0 +1,122 @@
+---
+title: Configuration files
+description: Keep a NyanCC command line in a JSON or YAML file with -config, share settings with extends, and inspect the result with -print-config.
+---
+
+`-config FILE` reads a JSON or YAML file that spells a command line as data. Every option has a key, so a file can say anything the command line can. Use it to keep the options of a project in one place.
+
+```yaml title="nyancc.yaml"
+std: gnu23
+I: [include, third_party/inc]
+D: {NDEBUG: null, VERSION: '"1.2"'}
+W: {"error=cpp": true}
+f: {unwind-longjmp: true}
+inputs: [src/main.c, src/util.c]
+program_args: [--verbose]
+```
+
+```sh
+$ nyancc -config nyancc.yaml
+```
+
+The file becomes ordinary arguments that go through the same parser as the command line, with the same validation, errors and meaning. `std: c99` fails exactly as `-std=c99` does.
+
+Nothing is read implicitly: NyanCC never looks for a `nyancc.yaml` in the working directory, because a file that changes what a command does depending on where it runs is surprising. Name the file with `-config`, or put `-config proj/nyancc.yaml` in a [response file](./preprocessing.mdx#response-files) or a shell alias. `-config FILE`, `-config=FILE`, `--config FILE` and `--config=FILE` are the same, and the option may be given several times.
+
+## Keys
+
+A key is the option's spelling without the leading dashes and without a trailing `=` or `,`.
+
+| Option | Key |
+|---|---|
+| `-std=gnu23` | `std: gnu23` |
+| `-o x.o` | `o: x.o` |
+| `-Iinc` | `I: [inc]` |
+| `-Wl,-z` | `Wl: [-z]` |
+| `-emit-go-asm pkg` | `emit-go-asm: pkg` |
+| `-emit-syso pkg dir` | `emit-syso: [pkg, dir]` |
+| `-DNAME`, `-DNAME=`, `-DNAME=v` | `D: {NAME: null}`, `D: {NAME: ""}`, `D: {NAME: v}` (or a list of `NAME[=v]` strings) |
+
+The value type follows the option:
+
+- **Flags** are booleans. `true` writes the option. `false` writes the negative form when there is one, and otherwise nothing, so it cancels an earlier `true`.
+- **Options with a value** are strings. A number keeps its text: `O: 2`. An option whose value may be empty (`O`, `g`) also takes `true`.
+- **Options that may repeat** (`D`, `I`, `l`, `Wl`, ...) are lists, one option per element.
+- **`f`, `m` and `W`** are mappings. `f: {unwind-longjmp: true}` is `-funwind-longjmp`. `false` is `-fno-NAME` where the option has one: `f: {strict-aliasing: false}`. A value option takes its value: `f: {max-include-depth: 50}`. `m: {arch: native}` is `-march=native`. `W: {NAME: true}` is `-WNAME` and `false` is `-Wno-NAME`; `W: {error: true}` is `-Werror`; `W: {"error=NAME": true}` is `-Werror=NAME`.
+- A `null` value leaves a key unset.
+
+Three keys are not options. `inputs` is a list of source paths, `program_args` is a list of arguments for the program after `--`, and `args` is a list of arguments spelled as on the command line, appended last. `extends` is described below.
+
+An unknown key, a duplicate key and a value of the wrong type are errors that name `file:line:column`, with a `did you mean` hint for a near miss:
+
+```text
+$ nyancc -config bad.yaml t.c
+nyancc: error: bad.yaml:1:1: unknown key "bogus"
+```
+
+## Look at the keys and the result
+
+`nyancc -print-config-schema` prints every key with its type and a description (YAML, or JSON with `-config-format json`).
+
+`nyancc -print-config [options] a.c` prints the effective configuration after merging all files and the command line: every key with its current value or its default, with a comment per key. The output is itself a valid configuration, so you can save it as a starting point. Paths in it are the effective ones, relative to the current directory.
+
+```sh
+$ nyancc -config proj/nyancc.yaml -print-config -c | grep -v '^ *#'
+c: true
+D:
+  - BASE=1
+  - VERSION="1.2"
+  - NDEBUG
+...
+```
+
+## Priority and merging
+
+The configuration is the lowest priority. Its options are placed before the command line's, so the command line overrides it: the last scalar wins (`-std=`, `-o`, `-target`), and lists such as `-I` and `-D` accumulate, with file entries first.
+
+When several files are involved:
+
+- The `extends` bases are read first, then the file itself. A later `-config` file is over an earlier one.
+- A boolean or single-valued option (`std`, `o`, `target`) replaces the same key from an earlier file; `false` cancels `true`.
+- A repeatable option (`D`, `I`, `Wl`, ...) accumulates in file order. A later file cannot remove an earlier entry.
+- A mode key (`c`, `E`, `M`, `MM`, `emit-*`, `f.syntax-only`) in a later file replaces the mode keys of earlier ones.
+- Within a file the keys keep the order they have in the file, which is the command-line order, so `D` and `U` interleave as written.
+- `inputs` and `program_args` are defaults. They are used only when the command line names no input (or no argument after `--`), and `program_args` only when the program runs. They are replaced by the last file that has them. Note gcc's rule: `nyancc -config f.yaml -- x y` with no input before `--` makes `x y` inputs.
+
+## Paths
+
+A path in a file is relative to the directory of the file that contains it, not to the working directory and not to the first file. A base file can therefore be shared from any directory. An absolute path stays as it is.
+
+This applies to `extends`, `inputs` and every key that holds a path or a list of paths: `o`, `output`, `I`, `include-directory`, `isystem`, `iquote`, `idirafter`, `include`, `L`, `MF`, `sysroot`, `layout-c`, `f.async-signal-safe-list`, `f.go-libc-allow-list`, `f.go-libc-deny-list` and the directory of `emit-syso`. `-` stays standard input or output in `inputs` and `o`.
+
+These are not resolved: `args` and `program_args` (taken verbatim), `cc` and `ld` (command names), `l`, `D`, and names and values in general. A relative `-config` path on the command line is relative to the working directory.
+
+## `extends`
+
+`extends: base.yaml` or `extends: [a.yaml, b.json]` reads those files first, relative to the file that names them, each in either syntax, and merges the file's own keys over them.
+
+```yaml title="base/common.yaml"
+std: gnu23
+W: {error: true}
+I: [inc]
+```
+
+```yaml title="proj/nyancc.yaml"
+extends: ../base/common.yaml
+D: {VERSION: '"1.2"'}
+inputs: [main.c]
+```
+
+Nesting is limited to 8 levels and a command reads at most 64 files. A file that extends itself, directly, through others or through a symbolic link, is an error that prints the cycle. Reading the same base twice through a diamond is fine, and its lists then repeat.
+
+## Syntax
+
+The extension picks the syntax: `.json`, or `.yaml` and `.yml`. Any other name is JSON if its first non-space character is `{`, and YAML otherwise.
+
+- JSON is read strictly: duplicate keys, trailing data and invalid UTF-8 are errors, and the line and column point at the token.
+- YAML allows one document only. Aliases, anchors, merge keys and custom tags are rejected, so a document cannot expand.
+- A file is at most 8 MiB and 64 levels deep, and an empty file is an error.
+
+## From Go
+
+The parser behind `-config` is exported. `nyancc.ReadConfigFiles(paths ...string) (*ConfigArgs, error)` reads files, and `ParseArgs` uses it for every `-config`. `(*Invocation).WriteInfo(io.Writer) error` writes the `-print-config` and `-print-config-schema` output. See [The Go API for command lines](../reference/cli.mdx#the-go-api-for-command-lines).

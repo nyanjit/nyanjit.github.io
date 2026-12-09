@@ -1,0 +1,159 @@
+---
+title: Preprocessing
+description: Use -E to see preprocessed output, define macros with -D and -U, control include search, write dependency files, and use response files.
+---
+
+NyanCC has its own preprocessor, which follows C23 in every `-std=` mode. It runs as part of every compile, and it is also available on its own with `-E`.
+
+## Looking at the output: `-E`
+
+`-E` preprocesses each input and prints the result on standard output, or into the file named by `-o`. Several inputs are written one after another.
+
+```c title="pp.c"
+#define SQUARE(x) ((x) * (x))
+#ifdef DEBUG
+#define LOG(msg) puts(msg)
+#else
+#define LOG(msg) ((void)0)
+#endif
+
+/* a comment */
+int f(int n) {
+    LOG("entering");
+    return SQUARE(n + 1);   // trailing
+}
+const char *where = __FILE__;
+int line = __LINE__;
+```
+
+```sh
+$ nyancc -E pp.c
+int f(int n) {
+( ( void ) 0 ) ;
+return ( ( n + 1 ) * ( n + 1 ) ) ;
+}
+const char *where = "pp.c";
+int line = 14;
+```
+
+The output is meant for reading, and for tools such as `-M`. It differs from `gcc -E`:
+
+- It prints tokens without line markers, like `gcc -E -P`. Each output line corresponds to the source line of the first token on it.
+- A space is written where the source had one, inside a macro expansion, and wherever two tokens would otherwise fuse (so `( ( void ) 0 )`).
+- Comments are removed, and so are `#pragma` lines.
+- Preprocessing stops at the first error and prints nothing; NyanCC does not emit partial output.
+
+Do not feed `-E` output to another compiler and expect the original semantics, in particular for `#pragma`.
+
+`-E` does not accept program arguments after `--`. The gcc options `-P`, `-C`, `-H` and `-dM` are not supported.
+
+When `-c` is combined with `-E` or `-fsyntax-only`, the latter wins, as in gcc.
+
+## Defining macros: `-D`, `-U`, `-undef`
+
+| Command line | Defines |
+|---|---|
+| `-DNAME` or `-D NAME` | `NAME` as `1` |
+| `-DNAME=VALUE` | `NAME` as `VALUE` (which may be empty or contain spaces) |
+| `-D'F(x,y)=x*y'` | a function-like macro (`...` and `__VA_ARGS__` work) |
+| `-UNAME` or `-U NAME` | removes the definition of `NAME` |
+| `--define-macro`, `--undefine-macro` | long forms of `-D` and `-U` |
+
+```sh
+$ nyancc '-DF(x,y)=x*y' -E -x c - <<<'F(2,3)'
+2 * 3
+$ nyancc -D N=4 -DEMPTY= -DFLAG -E -x c - <<<'N EMPTY FLAG|'
+4 1 |
+$ nyancc -DX=1 -UX -E -x c - <<<'X'
+X
+```
+
+The options apply to every source file in the command, in command-line order, after the predefined macros and before the first line of the source, as if `#define` and `#undef` lines came first. A later `-D` replaces an earlier definition of the same name without complaint. A `#define` in the source that differs from the one on the command line is the usual "incompatible redefinition" error, so guard defaults with `#ifndef`.
+
+The macros the C standard forbids you to change (`__STDC_VERSION__`, `__FILE__`, `__LINE__`, `__DATE__`, `__TIME__`, `__has_include`, `__has_embed`, `__has_c_attribute`, `__has_attribute`, `defined` and the other reserved `__STDC_*` names) are rejected with status 1. gcc only warns:
+
+```text
+nyancc: a.c: -D__STDC_VERSION__=1: cannot define predefined macro __STDC_VERSION__
+```
+
+Every other predefined macro, including the platform macros, can be changed (`-U__linux__`, `-D__SIZEOF_INT__=9`). A bad macro name or a missing `)` in `-DNAME(` is an error that names the option. A missing name (`-D` as the last argument) is a usage error, status 2.
+
+### Predefined macros
+
+NyanCC predefines `__STDC__`, `__STDC_VERSION__` (`202311L`, or `201710L` and `201112L` under `-std=c17` and `-std=c11`), `__STDC_HOSTED__` (0 with `-ffreestanding`), `__STDC_UTF_16__`, `__STDC_UTF_32__` and the target description macros (`__linux__`, `__aarch64__` or `__x86_64__`, `__LP64__`, `__SIZEOF_*__`, `__BYTE_ORDER__`, `__CHAR_UNSIGNED__`, `__SIZE_TYPE__`, ...), which follow `-target`. For macOS targets it defines `__APPLE__` and `__MACH__`, and for Windows targets `_WIN32`, `_WIN64` and `_M_X64` or `_M_ARM64`. `-undef` removes the target macros but keeps the standard ones. `__GNUC__` is not defined unless you ask for it with `-fgnuc-version=MAJOR[.MINOR[.PATCH]]`.
+
+```sh
+$ echo '__STDC_VERSION__ __CHAR_UNSIGNED__ __SIZEOF_LONG__ __aarch64__' | nyancc -E -
+202311L 1 8 1
+```
+
+## Include search
+
+`#include "file.h"` searches, in order: the directory of the including file, `-iquote` directories, `-I` directories, `-isystem` directories, NyanCC's bundled headers, then `-idirafter` directories. `#include <file.h>` skips the first two. `-nostdinc` removes the bundled headers from the search.
+
+```sh
+$ nyancc -Iinc -DVERBOSE=2 src/main.c
+from inc 1 2
+```
+
+`-include FILE` includes `FILE` before the first line of each source, after the `-D` and `-U` options. Include nesting is limited to 100 levels; change it with `-fmax-include-depth=N`. A source file may be at most 256 MiB, change with `-fmax-source-bytes=N`.
+
+The full story of the bundled headers, glibc's headers and which names each feature test macro enables is in [Headers and libc](./headers-and-libc.mdx).
+
+Beyond the C23 core, the preprocessor supports `#embed` and `__has_embed`, `#elifdef` and `#elifndef`, `#warning`, `__VA_OPT__`, `#pragma once` and `#pragma pack`. Any other non-`STDC` pragma is ignored silently; `#pragma STDC FP_CONTRACT`, `FENV_ACCESS`, `FENV_ROUND` and `CX_LIMITED_RANGE` are recognised.
+
+## Dependency files
+
+The `-M` family prints or writes a Makefile rule listing the files a source reads:
+
+| Option | Effect |
+|---|---|
+| `-M` | Print the rule instead of compiling (implies `-E`). |
+| `-MM` | Like `-M`, but leave out headers found under `-isystem` or `-idirafter`. |
+| `-MD` | Compile (`-c`, `-o` or `-fsyntax-only`) and also write the rule to a file. |
+| `-MMD` | Like `-MD` with `-MM`'s omissions. |
+| `-MF FILE` | Write the rule to `FILE`. Without `-MF`, `-MD` writes `<output or input base>.d` in the current directory. |
+| `-MT TARGET` | Use `TARGET` as the rule's target instead of `<input base>.o`. |
+| `-MQ TARGET` | Like `-MT`, and quote `$` for Make. |
+| `-MP` | Add an empty rule for each header, so deleting a header does not break `make`. |
+| `-MG` | Accepted and ignored. |
+
+```sh
+$ nyancc -M -Iinc src/main.c
+main.o: \
+ src/main.c \
+ src/local.h \
+ inc/cfg.h
+$ nyancc -MP -MM -MT out/e.o e.c
+out/e.o: \
+ e.c \
+ e.h
+
+e.h:
+```
+
+Dependencies are the files read by `#include`. Files read by `#embed` are not listed, and neither are the headers built into NyanCC (so `<stdio.h>` does not appear). `-MF`, `-MT`, `-MQ` and `-MP` need one of `-M`, `-MM`, `-MD` or `-MMD`. `-MD` and `-MMD` need `-c`, `-o`, `-E` or `-fsyntax-only`.
+
+A typical Makefile pattern, as with gcc:
+
+```make
+%.o: %.c
+	nyancc -c -MMD -MP $<
+-include $(wildcard *.d)
+```
+
+## Response files
+
+`@file` reads options and inputs from a file, so a long command line can live in a build system:
+
+```text title="opts.rsp"
+-Iinc
+-DVERBOSE=9
+```
+
+```sh
+$ nyancc @opts.rsp src/main.c
+from inc 1 9
+```
+
+Within a response file, white space separates arguments, single or double quotes group them, and a backslash quotes the next character. Files may nest up to 16 deep. Arguments after `--` are not expanded. An unreadable `@file` stays a literal argument (and is then reported as a missing input).

@@ -1,0 +1,58 @@
+---
+title: KV cache and prefix reuse
+description: How Nyanfer pages the attention cache, how SmolLM2 shares full pages between prompts, and which flags control it.
+---
+
+Attention needs the keys and values of every earlier token. Nyanfer stores them in a KV cache. All four CPU executors keep their attention cache in **64-token pages** and hand NyanCL logical row views over those pages, so a sequence can grow without copying.
+
+## Which model caches what
+
+| Model | Attention cache | Other sequence state |
+|---|---|---|
+| SmolLM2 | Model-wide CPU page pool with a prefix tree | Full pages can be shared between requests |
+| Gemma 4 | Private CPU KV pages, sliding window or full history | Later layers reuse earlier layers' KV within one sequence |
+| Nemotron, CPU | Private CPU KV pages for the attention blocks | Mamba convolution history and selective state |
+| Nemotron, CUDA | KV state per attention layer on the GPU | Mamba history, selective state and residual stream on the GPU |
+| Qwen4, CPU | Per-layer KV rows for the full-attention layers | Convolution history and DeltaNet state |
+| Qwen4, CUDA | GPU pages managed by NyanCL | Recurrent state on the GPU |
+
+Only SmolLM2 shares cache between requests. The other executors allocate private pages per sequence. Reusing an earlier prefix in a model with recurrent layers would also need the recurrent state at that same position, which is why prefix reuse is limited to the attention-only SmolLM2.
+
+## Prefix reuse in SmolLM2
+
+Pass several `-prompt` flags to one process. The process loads the weights once, and later prompts reuse full pages that earlier prompts computed:
+
+```sh
+prefix=$(seq -s, 0 63)
+./nyanfer -kv-blocks 2 -prompt "$prefix,64" -prompt "$prefix,65" -generate 2
+```
+
+Before the first token of each request, Nyanfer prints:
+
+```text
+prompt=65 cached_tokens=64 kv_blocks=...
+```
+
+The second request here reports `cached_tokens=64`: its first 64 tokens match a full page already in the cache. The rules are:
+
+- Only **complete** 64-token pages are shared. A partial page is private to its request.
+- When the whole prompt matches on a page boundary, one page is recomputed, because the model needs fresh logits for the last token.
+- A page becomes shareable only after the forward pass that fills it succeeds.
+- Under memory pressure the pool evicts the least recently used page that no request is using. A request that still cannot fit fails with a pool exhaustion error.
+
+### Flags
+
+| Flag | Range | Default | Effect |
+|---|---|---|---|
+| `-kv-blocks N` | 1 to 128 | 128 | Model-wide limit on physical pages. One page holds 64 positions for all 30 layers and costs 2.8125 MiB of FP32 KV data. |
+| `-prefix-cache-blocks N` | 0 or more | 128 | Limit on retained full pages. `0` turns off prefix matching but keeps paging. |
+
+128 pages cover the model's full 8,192 positions. Storage is allocated as the sequence grows, and released storage stays in the pool for reuse, up to the high-water mark (at most 360 MiB by default).
+
+These flags are rejected for other models: `-kv-blocks is only available for SmolLM2`. Repeating `-prompt` is also SmolLM2-only.
+
+## Sessions
+
+Each request runs in its own session, which owns the scratch buffers and the cache references for one sequence. Closing a session releases the prepared attention plans. When you use the executors from Go inside the repository, call `session.Reset()` between requests on a session to release live page references, and `session.Close()` when done.
+
+The prefix reuse behaviour is tested against reference outputs: the end-to-end `text` check expects a follow-up prompt to report cached tokens from a page made of prompt tokens and generated tokens, and expects unrelated requests to report zero. See [Verification](./verification.mdx).

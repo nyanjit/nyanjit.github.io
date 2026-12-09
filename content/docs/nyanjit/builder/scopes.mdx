@@ -1,0 +1,149 @@
+---
+title: Scopes
+description: Bound the lifetimes of values and variables with Enter and Leave, export results to the enclosing scope, and mark long loops async-safe.
+---
+
+A scope is a region of the function between `Enter` and `Leave`. Values and variables created inside it expire at `Leave`, except the values you export. Scopes are optional: a function with no `Enter` at all is valid. They are useful for two reasons:
+
+- **Smaller live state.** Scopes tell the register allocator exactly when values and variable homes die. Wrapping each round of a long, unrolled computation in `Enter` and `Leave` keeps register pressure and spills low.
+- **Preemption.** In a Go-managed function, `Enter(builder.AsyncSafe)` marks code where the Go runtime may preempt a long-running loop. See [Async-safe scopes](#async-safe-scopes).
+
+## Enter and Leave
+
+| Method | Effect |
+| --- | --- |
+| `Enter(options ...ScopeOption)` | Opens a nested scope. Everything visible before `Enter` stays usable inside. |
+| `Leave(exports ...Value)` | Closes the current scope. The listed values stay usable in the enclosing scope; every other value and variable created inside it expires. |
+
+```go
+b := nyanjit.NewBuilder()
+x := b.ParamNative()
+
+b.Enter()
+shifted := b.Add(x, b.ConstNative(2))
+scaled := b.Mul(shifted, b.ConstNative(3))
+b.Leave(scaled) // export scaled; shifted and the two constants expire
+
+b.Return(b.Add(scaled, x)) // (x + 2) * 3 + x
+program, err := b.Finish()
+```
+
+Called with `9`, this returns `42`. It is the [scopes example](../examples.mdx#scopes): run it with `go run ./examples/scopes`.
+
+Call `Leave()` with no arguments when nothing needs to survive the scope.
+
+## Exporting values
+
+`Leave` moves each exported value into the enclosing scope, so it stays usable until that scope ends.
+
+- **Export only values created in the scope you are leaving.** A value from an outer scope is already visible there; listing it in `Leave` is an error.
+- **List each value once.**
+- **Export at every boundary a value must cross.** A value exported from an inner scope belongs to the middle scope, and expires when the middle scope ends unless the middle scope's `Leave` exports it too:
+
+```go
+x := b.ParamNative()
+b.Enter()        // middle scope
+b.Enter()        // inner scope
+y := b.Add(x, b.ConstNative(1))
+b.Leave(y)       // y now belongs to the middle scope
+z := b.Mul(y, b.ConstNative(2))
+b.Leave(z)       // export z; y expires here
+b.Return(z)      // x = 4 returns 10
+```
+
+Writing `b.Leave()` instead of `b.Leave(z)` and returning `y` fails: `y` expired with the middle scope.
+
+To carry a value out without computing it inside the scope, keep it in a variable declared outside instead (see below).
+
+## Variables and scopes
+
+[Variables](./control-flow.mdx#variables) follow the same rules as values:
+
+- A `Var` declared outside a scope can be read with `Get` and updated with `Set` inside it. The update is visible after `Leave`.
+- A `Var` declared inside a scope expires at its `Leave`. Using it afterwards is an error.
+- Declare a scope's variables in its **entry sequence**: after `Enter` and before the scope's first `Jump`, `Branch` or `Return`. A later `Var` call fails with `scope N entry sequence is already terminated`.
+
+This loop keeps its counter in the scope and its result in a variable of the enclosing scope:
+
+```go
+n := b.ParamNative()
+total := b.Var(b.ConstNative(0)) // lives in the root scope
+
+b.Enter()
+i := b.Var(n)                    // lives in this scope only
+loop, done := b.NewLabel(), b.NewLabel()
+b.Bind(loop)
+b.Branch(b.IsZero(b.Get(i)), done)
+b.Set(total, b.Add(b.Get(total), b.Get(i)))
+b.Set(i, b.Sub(b.Get(i), b.ConstNative(1)))
+b.Jump(loop)
+b.Bind(done)
+b.Leave()                        // i expires; total keeps its value
+
+b.Return(b.Get(total))           // n = 10 returns 55
+```
+
+## Control flow inside a scope
+
+- **Labels belong to a scope.** A label belongs to the scope that is current when you call `NewLabel`. `Jump` and `Branch` may only target labels of the current scope, so control never enters or leaves a scope by a jump. The example above creates `loop` and `done` after `Enter` for this reason. A branch to a label of an outer scope fails with `label is unknown or belongs to another scope`.
+- **Leave on the path that reaches the end.** Execution leaves a scope only by running its `Leave`.
+- **Return outside scopes.** `Return` while a nested scope is still open fails with `nested scope is still open`. Leave every scope first, exporting the value you want to return.
+- **Blocks.** When a scope contains a jump or branch, `Enter` also ends the preceding block, so `Bind` may follow `Enter` immediately without an explicit `Jump`. A scope that holds only straight-line code stays in the current block. Declare the function's parameters (`Param...`) before an `Enter` whose scope contains control flow.
+
+A scope can also sit inside a loop body. Here each iteration's temporaries expire before the back edge:
+
+```go
+n := b.ParamNative()
+acc, i := b.Var(b.ConstNative(0)), b.Var(n)
+loop, done := b.NewLabel(), b.NewLabel()
+b.Bind(loop)
+b.Branch(b.IsZero(b.Get(i)), done)
+b.Enter()
+sq := b.Mul(b.Get(i), b.Get(i))           // expires at Leave
+b.Set(acc, b.Add(b.Get(acc), sq))
+b.Set(i, b.Sub(b.Get(i), b.ConstNative(1)))
+b.Leave()
+b.Jump(loop)
+b.Bind(done)
+b.Return(b.Get(acc))                       // n = 4 returns 30
+```
+
+The [sha256 example](../examples.mdx#sha256) uses the same pattern for each of its unrolled rounds, and the [SIMD guide](./simd.mdx) uses it to keep vector temporaries from piling up.
+
+## Errors
+
+The Builder records the first misuse and reports it from `Finish`. Every one of these errors matches `errors.Is(err, compile.ErrInvalidFunction)`. A use after `Leave` is also an `*ir.ValidationError` and matches `ir.ErrInvalidProgram`. See [Symbols and errors](../compiler/symbols-and-errors.mdx).
+
+| Mistake | Message (abridged) |
+| --- | --- |
+| Using a value after its scope's `Leave` | `value N is used after its scope's Leave` |
+| Exporting a value from an outer scope, or the same value twice | `Leave: nyanjit: invalid function` |
+| `Leave` with no open scope | `Leave: nyanjit: invalid function` |
+| `Return` inside an open scope | `nested scope is still open` |
+| `Var` after the scope's first jump or branch | `scope N entry sequence is already terminated` |
+| `Get` or `Set` of a variable whose scope has ended | `foreign, invalid, or out of scope` |
+| Jumping to a label of another scope | `label is unknown or belongs to another scope` |
+
+## Async-safe scopes
+
+Generated frames register no pointer maps, so by default the Go runtime cannot preempt generated code asynchronously. A long loop that makes no calls then delays garbage collection and stop-the-world operations until it finishes. In a function compiled for the [Go-managed context](./abi.mdx#call-contexts), pass `builder.AsyncSafe` to `Enter` to let the runtime preempt the code in that scope:
+
+```go
+import "github.com/nyanjit/nyanjit/builder"
+
+b.Enter(builder.AsyncSafe) // the runtime may preempt the code in this scope
+// ... a long loop with no calls ...
+b.Leave(result)
+```
+
+- Nested scopes inherit the mark.
+- Inside the scope, preemption works as it does for compiled Go code: within about one scheduler tick (10 ms) for a time slice, and within a few microseconds for a garbage collection.
+- The mark is honored only for `ContextGoManaged` functions on Go 1.26 and 1.27, and ignored elsewhere, where the code stays unpreemptible. It is also ignored with `GODEBUG=asyncpreemptoff=1`. Frame entry and exit, write-barrier fast paths and out-of-line paths inside the scope stay unpreemptible.
+- On ppc64le the runtime restores only the floating-point half of the vector registers and returns through `CTR`. NyanJIT therefore makes no point safe where a vector register or a `CTR` loop count is live. A marked scope keeps vectors in memory where each of its blocks begins, and its loops do not use `CTR` (`PreferCompactLoops` does not fuse them). A loop whose body is mostly vector code has few preemptible points and may run several scheduler ticks before it stops.
+- A `context.Context` cancellation still cannot interrupt a running loop. Build your own iteration limit if a loop may run for a long time.
+
+See [Calling Go code](./calling-go.mdx#managed-frames), [Unwinding](../advanced/unwinding.mdx) and the [safety model](../reference/safety.mdx#preemption).
+
+## In the IR
+
+`Enter` and `Leave` lower to `OpScopeEnter` and `OpScopeLeave`, with a `ScopeExit` record that lists the exported and hidden values and the async-safe mark. Front ends that emit IR directly with `ir.ProgramBuilder` do not use scopes. See [Scopes and variables](../reference/ir/scopes-and-variables.mdx) in the IR reference.

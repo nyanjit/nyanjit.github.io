@@ -1,0 +1,169 @@
+---
+title: Running programs
+description: How NyanCC compiles and runs a C program inside its own process, and how arguments, exit status and standard input behave.
+---
+
+When the command line has no `-c`, `-o`, `-E`, `-fsyntax-only` or `-emit-*` option, NyanCC runs your program. This is the JIT mode: it compiles every function to machine code in memory, then calls `main` on the same thread inside the `nyancc` process.
+
+```sh
+$ nyancc prog.c
+```
+
+gcc would link an `a.out` here. NyanCC never does; use `-o` for that ([Objects and executables](./objects-and-executables.mdx)).
+
+## Inputs
+
+All the source files on the command line are compiled and linked into one in-memory program, so a program can span several files:
+
+```c title="util.c"
+int square(int x) { return x * x; }
+```
+
+```c title="app.c"
+#include <stdio.h>
+
+int square(int);
+
+int main(int argc, char **argv) {
+    printf("%d\n", square(argc + 6));
+    return 0;
+}
+```
+
+```sh
+$ nyancc app.c util.c
+49
+```
+
+Exactly one of the files defines `main`. A source file named `-` is read from standard input. Any other file name is accepted as C, except names that look like objects, archives, assembly or C++ (`.o`, `.a`, `.so`, `.s`, `.S`, `.cc`, `.cpp` and similar); put `-x c` before such a name to force it. Options such as `-D`, `-I` and `-std=` apply to every file.
+
+## Program arguments
+
+`--` ends NyanCC's options. With at least one source file before it, everything after it is passed to the program:
+
+```sh
+$ nyancc args.c -- -x --help
+args.c
+-x
+--help
+```
+
+`argv[0]` is the path of the first source file, exactly as you typed it. Without `--`, anything that starts with `-` is read as an option to NyanCC (`nyancc args.c --help` prints NyanCC's help) and any other word is another source file. Always use `--` before program arguments.
+
+## Exit status
+
+The exit status of `nyancc` is the status of the program:
+
+- Returning `n` from `main` is `exit(n)`.
+- `exit(n)` and `_Exit(n)` end the process with `n & 0xff`. Because the program runs in the `nyancc` process, they end `nyancc` too. Functions registered with `atexit` run first, as usual.
+- Compile errors and option errors never reach the program. `nyancc` exits with status 1 for a compile error or an unrecognised option, and 2 for misuse of the command line (for example, no input files). See [Exit status and messages](../reference/cli.mdx#exit-status-and-messages).
+
+```c title="status.c"
+int main(int argc, char **argv) { return argc * 10; }
+```
+
+```sh
+$ nyancc status.c -- a b; echo $?
+30
+```
+
+A program that crashes takes `nyancc` down with it, because they share a process:
+
+- `abort()`, a failed `assert`, `raise(SIGABRT)` and NyanCC's run-time guards end the process by SIGABRT, as in a native program. The shell sees status 134 (128 + 6).
+- A crash signal (a null pointer dereference, SIGBUS, SIGFPE, SIGILL) makes the Go runtime print a report with goroutine traces to standard error, and the exit status is 2. If you need the usual shell status for those (128 + signal number), build an executable with `-o` and run that.
+
+## Standard input and output
+
+The program uses the process's own standard streams. Reading standard input works as in any program:
+
+```c title="count.c"
+#include <stdio.h>
+
+int main(void) {
+    int c, n = 0;
+    while ((c = getchar()) != EOF)
+        n++;
+    printf("%d bytes\n", n);
+    return 0;
+}
+```
+
+```sh
+$ echo hello | nyancc count.c
+6 bytes
+```
+
+If the *source* is read from standard input (`nyancc -`), the program then sees end of file when it reads standard input.
+
+## What the program can call
+
+The C library of an in-process program is the glibc already loaded in the `nyancc` process. A call to a function NyanCC does not know how to bind is a compile-time error, not a run-time symbol failure:
+
+```text
+nyancc: ex3.c:1:18: undefined function "stat"
+```
+
+The functions NyanCC binds are the ones its bundled headers declare (the ISO C library, plus the POSIX and GNU names those headers add under feature test macros such as `_POSIX_C_SOURCE` and `_GNU_SOURCE`) plus a short list of POSIX functions a signal handler may call: `read`, `write`, `open`, `close`, `lseek`, `dup`, `dup2`, `pipe`, `_exit`, `getpid`, `getppid`, `pause`, `sleep`, `usleep`, `nanosleep`, `alarm`, `pthread_self`, `pthread_kill` and `pthread_sigmask`. Declare them yourself or include glibc's headers (see [Headers and libc](./headers-and-libc.mdx)); they bind when the declaration matches.
+
+For anything else (`stat`, `socket`, `mmap`, `fork`, third-party libraries), compile with `-c` or `-o` and link. A native link resolves every symbol the usual way.
+
+Threads work through `<threads.h>`:
+
+```c title="thr.c"
+#include <stdio.h>
+#include <threads.h>
+
+static int work(void *arg) { printf("in thread %d\n", *(int *)arg); return 7; }
+
+int main(void) {
+    thrd_t t;
+    int v = 3, r;
+    thrd_create(&t, work, &v);
+    thrd_join(t, &r);
+    printf("joined %d\n", r);
+    return 4;
+}
+```
+
+```sh
+$ nyancc thr.c; echo "status=$?"
+in thread 3
+joined 7
+status=4
+```
+
+## Options that do not apply
+
+Run mode generates code for the host, so some options are errors here:
+
+| Option | Message |
+|---|---|
+| `-target T` | `-target requires an emission option`: pick `-c`, `-o`, `-E` or an `-emit-*` mode. |
+| `-l`, `-L`, `-cc`, `-Wl,...`, `-static`, `-nostdlib` | `-cc, -L and -l require -o` (or `-nostdlib requires -o`). Nothing is linked in run mode. |
+| `-sysroot` | requires `-o` or `-emit-syso`. |
+
+Optimisation options (`-O0` to `-O3`, `-Os`, `-Ofast`) and `-g` are accepted and ignored: there is a single code generation strategy and no debug information.
+
+## Freestanding programs
+
+With `-ffreestanding` the translation environment is freestanding (`__STDC_HOSTED__` is 0). The driver then looks for an external definition of `_start` taking `(void)` or `(int, char **)` and returning `int` or `void`, and calls it instead of `main`. An `int` result is the exit status and a `void` result exits with status 0. If `_start` is absent, `main` is used. See [Objects and executables](./objects-and-executables.mdx#freestanding-executables) for linking such a program.
+
+## Warnings and `-Werror`
+
+Warnings print to standard error before the program starts. `-Werror` (or `-Werror=<name>`) turns the named warnings into errors and NyanCC then does not run the program:
+
+```sh
+$ nyancc -Werror=cpp wr.c
+wr.c:1:2: #warning "careful" [-Werror=cpp]
+nyancc: 1 warning(s) treated as errors
+```
+
+The warning names are listed in the [CLI reference](../reference/cli.mdx#warning-options).
+
+## Differences from a compiled executable
+
+The same source behaves the same way in all modes except in a few places the C standard leaves undefined or implementation-defined:
+
+- Writing to a string literal succeeds in the JIT (the storage is ordinary memory) and faults in `-c`, `-o` and `-emit-syso` output, where literals go to `.rodata`.
+- `longjmp`, `setjmp` and the context functions are NyanCC's own in every mode. See [setjmp and contexts](../language/setjmp-and-contexts.mdx).
+- `[[nyancc::go_abi]]` functions and `<nyancc/go.h>` goroutines exist only when a Go program drives the compiled code; see [Go interoperability](../go/overview.mdx).

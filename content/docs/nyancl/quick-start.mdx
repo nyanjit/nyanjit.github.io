@@ -1,0 +1,162 @@
+---
+title: Quick start
+description: Add two vectors with the nyancl command, then run the same kernel from a Go program, and try an FP32 row reduction.
+---
+
+This page assumes the checkouts are laid out as in [Installation](./installation.mdx). Run the command examples from the `nyancl` directory.
+
+## 1. Add two vectors from the command line
+
+The kernel `testdata/add.cl` in the checkout adds two arrays of unsigned 32-bit integers:
+
+```c title="testdata/add.cl"
+(__kernel {
+    auto i = __program_id(0) * 8 + __range(0, 8);
+    auto live = i < n;
+    auto x = __load(A, i, .mask = live, .fill = 0u);
+    auto y = __load(B, i, .mask = live, .fill = 0u);
+    __store(C, i, x + y, live);
+})
+```
+
+Send the buffers as one JSON object on standard input. Give `C` the room for the output, and tell the command how many elements to process with `-n`:
+
+```sh
+$ echo '{"A":[1,2,3,4,5],"B":[10,20,30,40,50],"C":[0,0,0,0,0]}' |
+    go run ./cmd/nyancl -n 5 testdata/add.cl
+{"A":[1,2,3,4,5],"B":[10,20,30,40,50],"C":[11,22,33,44,55]}
+```
+
+The command prints every buffer. `C` now holds the sums.
+
+### How the kernel works
+
+One program handles eight logical positions at a time. For program 0, `i` covers positions 0 to 7. The comparison `i < n` is true for the first five lanes and false for the last three. The masked loads supply zero for inactive lanes and never read past the end of an input. The store writes only the live lanes.
+
+For longer inputs, program 1 starts at position 8, and so on. The number of programs follows from `-n` and the block width of 8. The eight-lane block is a logical width, not a promise about CPU vector instructions.
+
+## 2. Call it from Go
+
+In your module (see [Use NyanCL from your own module](./installation.mdx#use-nyancl-from-your-own-module)), save this as `main.go`:
+
+```go title="main.go"
+package main
+
+import (
+    "context"
+    "fmt"
+    "log"
+
+    cl "github.com/nyanjit/nyancl"
+)
+
+const source = `(__kernel {
+    auto i = __program_id(0) * 8 + __range(0, 8);
+    auto live = i < n;
+    auto x = __load(A, i, .mask = live, .fill = 0u);
+    auto y = __load(B, i, .mask = live, .fill = 0u);
+    __store(C, i, x + y, live);
+})`
+
+func main() {
+    a := []uint32{1, 2, 3, 4, 5}
+    b := []uint32{10, 20, 30, 40, 50}
+    out := make([]uint32, len(a))
+
+    err := cl.Open(context.Background(), func(ctx context.Context, factory cl.SessionFactory) error {
+        session, err := factory(nil, nil)
+        if err != nil {
+            return err
+        }
+        return session.Execute(ctx, cl.Command{
+            Kernel: cl.Kernel{Source: source},
+            Count:  len(a),
+            Uint:   map[string][]uint32{"A": a, "B": b, "C": out},
+        })
+    })
+    if err != nil {
+        log.Fatal(err)
+    }
+    fmt.Println(out)
+}
+```
+
+```sh
+$ go run .
+[11 22 33 44 55]
+```
+
+What the program does:
+
+- `cl.Open` runs your callback inside a supervisor scope. When the callback returns, the scope cancels its context, drains outstanding work and closes every session you created.
+- `factory(nil, nil)` creates a session. The two arguments are a topology of named devices and a placement policy. Two nils select the built-in CPU.
+- `session.Execute` runs one command and returns when it is done. Use the callback's context for the work so that cancellation reaches it.
+- The output slice belongs to you. `C` is written only after the launch succeeds, and it stays valid after the session closes.
+
+Try appending four values to each input. `Count` follows the length, and the ninth element runs in a second block.
+
+## 3. Sum the rows of a matrix
+
+FP32 kernels use a launch grid and rectangular buffers instead of a count. This kernel sums each row of `X` into one value of `Y`:
+
+```c title="testdata/row_sum.cl"
+(__kernel {
+    auto r = __program_id(0);
+    auto c = __range(0, __specialize(width));
+    auto live = c < N;
+    auto x = __load(X, __at(r, c), .mask = live);
+    auto total = __sum(x, .mask = live);
+    __store(Y, r, total, .mask = r < R);
+})
+```
+
+The launch object has a `grid`, integer `constants` and the `buffers`:
+
+```sh
+$ echo '{"grid":[2],"constants":{"width":4,"N":3,"R":2},"buffers":{"X":[[1,2,3],[4,5,6]],"Y":[[0,0]]}}' |
+    go run ./cmd/nyancl -fp32 testdata/row_sum.cl
+{"X":[[1,2,3],[4,5,6]],"Y":[[6,15]]}
+```
+
+The grid `[2]` launches two programs, one per row. Each considers four columns (`width`) and masks off the fourth because `N` is 3. `Y` has one row of two values because the store uses the single index `r`, which addresses the first row of `Y`.
+
+In Go, the same launch uses `Command.Rows` with `Kernel.Grid` and `Kernel.Constants`:
+
+```go
+err = session.Execute(ctx, cl.Command{
+    Kernel: cl.Kernel{
+        Source:    rowSum,
+        Grid:      []int{2},
+        Constants: map[string]int{"width": 4, "N": 3, "R": 2},
+    },
+    Rows: map[string][][]float32{
+        "X": {{1, 2, 3}, {4, 5, 6}},
+        "Y": {{0, 0}},
+    },
+})
+```
+
+## If something goes wrong
+
+| Message | Meaning |
+|---|---|
+| `nyancl: cl: buffer "C" has 1 elements, need 3` | A buffer is shorter than `-n` (or `Count`). Allocate room for the output. |
+| `nyancl: read buffers: EOF` | Nothing arrived on standard input. Pipe the JSON in. |
+| `cl:5:31: unknown value "BN"` | The kernel uses a constant the launch did not supply. Add it to `constants`. |
+
+## Next steps
+
+<Cards>
+  <Card title="Kernels and commands" href="/nyancl/guides/kernels-and-commands">
+    Launch modes, masks and every command field.
+  </Card>
+  <Card title="Prepared plans" href="/nyancl/guides/prepared-plans">
+    Keep weights resident and reuse a compiled kernel.
+  </Card>
+  <Card title="CUDA" href="/nyancl/guides/cuda">
+    Run the same kernels on an NVIDIA GPU.
+  </Card>
+  <Card title="Kernel language" href="/nyancl/reference/kernel-language">
+    Builtins, shapes, reductions and loops.
+  </Card>
+</Cards>

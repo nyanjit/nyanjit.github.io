@@ -1,0 +1,132 @@
+---
+title: Hardening
+description: Opt in to constant blinding, randomized entry placement and bounds-check speculation barriers with Func.Harden.
+---
+
+`compile.Func.Harden` is an opt-in mode that makes generated code harder to abuse as a source of attacker-chosen instruction bytes, and harder to use for bounds-check bypass. It defaults to `false`.
+
+```go
+f := compile.Func{ABI: abi.C, Harden: true}
+code, err := nyanjit.Compile(program, compile.TargetSpec{}, f)
+```
+
+It enables three protections:
+
+| Protection | What it does |
+| --- | --- |
+| [Constant blinding](#constant-blinding) | Scalar constants are stored XOR-encoded with a fresh random key and decoded at run time, so a constant does not appear as an immediate in the code. |
+| [Randomized entry placement](#entry-placement) | Each `Bind` places the code at a random 16-byte-aligned offset inside its mapping, behind trap instructions. |
+| [Bounds-edge protection](#bounds-edges) | After a bounds check, a conditional move clamps the index to zero when the check fails, and control labels begin with a speculation barrier. |
+
+Both [tiers](./tiers.mdx) implement it with the same guarantees and the same acceptance rules. Their code differs in register choice, and the SSA pipeline also places a barrier at the function entry and at the start of a joined block.
+
+<Callout type="warn" title="What hardening is not">
+Hardening raises the cost of some attacks. It is not a sandbox, process isolation or a general Spectre defense. It does not defend against speculative indirect entry, and it does not replace processor mitigations. Raw addresses, native callees, symbols, compile options, termination and callback memory lifetimes remain contracts the host must keep. See [Safety](../reference/safety.mdx).
+</Callout>
+
+## Randomized output
+
+A Unit retains its randomized lowering choices, so its listing and its template bytes describe the same body. Separate lowerings of the same program produce different bytes and sometimes different resource reports, and so does each `Bind` for placement. Without `Harden`, lowering is deterministic.
+
+```go
+for i := 0; i < 2; i++ {
+	unit, _ := compile.Lower(target, program, compile.Func{ABI: abi.C, Harden: true})
+	listing, _ := unit.Listing() // differs between iterations
+	_ = listing
+}
+```
+
+Randomness comes from `crypto/rand`. A failure of the random reader is an error, never a silent fallback to unhardened code.
+
+## Target support
+
+| Target | Blinding and randomized mapping | Programs with control flow |
+| --- | --- | --- |
+| amd64 | Supported | Clamp plus `LFENCE` |
+| 386 | Supported, including paired uint64 values | Clamp plus `LFENCE` |
+| arm64 | Supported | Clamp plus `DSB SY` and `ISB` |
+| riscv64 | Supported | `ErrUnsupported` |
+| loong64 | Supported | `ErrUnsupported` |
+| ppc64le | Supported | Clamp plus `ori 31,31,0` |
+
+Hardened control flow emits a speculation barrier, and each target reports what that barrier rests on. Harden accepts an architectural barrier (arm64) or a platform one (x86, POWER), and fails during lowering, before any mapping, on a target that has neither. It does not silently omit the protection. Ordinary memory-ordering fences are not treated as substitutes.
+
+Platform barriers need host configuration that the code cannot check:
+
+- **x86.** The host must provide dispatch-serializing `LFENCE` behavior, including any processor or OS configuration it needs.
+- **POWER.** `ori 31,31,0` is the barrier Linux uses for `barrier_nospec`. It stops speculation only once host firmware enables it, and is otherwise a no-op.
+- **RISC-V and LoongArch.** There is no ratified speculation barrier, so a hardened program with control flow returns `compile.ErrUnsupported`. Loongson states that its cores mitigate bounds-check bypass internally, which is a vendor claim and not an ISA contract.
+
+For a program without control flow, riscv64 and loong64 still blind constants and randomize placement.
+
+## Constant blinding
+
+Blinding runs after immediate and address selection. Each scalar constant gets a fresh random XOR key from `crypto/rand`. The encoded value and the key are materialized, then combined at run time. On amd64:
+
+```asm
+0000  mov RCX, 0x529cea7e813f93f
+000a  mov R11, 0x529cea7e930bc58
+0014  xor RCX, R11
+0017  add RCX, RDI
+001a  mov RAX, RCX
+001d  ret
+```
+
+The constant `0x1234567` never appears in the listing. Also blinded: arithmetic immediates, shift counts, folded scales and displacements, and native vector constants (which use independently randomized pool data and an XOR). Scalarized vectors use the scalar path.
+
+Left as they are:
+
+- Floating-point scalar constants keep their exact bits.
+- Symbol relocations stay ordinary host-supplied addresses.
+- Trusted ABI offsets, instruction selectors and compiler-generated zero and one constants.
+
+Blinding frustrates building chosen instruction streams from numeric payloads. It does not encrypt constants, because the key and the encoded value sit side by side in the code. It does not promise that no byte pattern occurs by coincidence, does not prevent all gadgets, and does not protect arbitrary raw machine code.
+
+Decoded constants are never marked rematerializable and never use the floating-point literal pool optimization. Control comparisons that occur after allocation borrow saved registers and reserved frame words, decode their immediate, compare and restore, without changing the comparison flags. These writes count toward the report's preservation and resource limits.
+
+## Entry placement
+
+Callable templates carry the setting to the execution layer. Each `Bind` picks one of 256 sixteen-byte-aligned offsets between 16 and 4096 bytes, from fresh random input. The prefix is filled with target trap instructions. That adds eight bits of placement entropy within the mapping, at a cost of up to 4096 bytes plus page rounding.
+
+```go
+for i := 0; i < 4; i++ {
+	code, _ := template.Bind(nil)
+	addr, _ := code.EntryAddress()
+	fmt.Printf("%#x\n", addr&0xfff) // different offsets
+	code.Close()
+}
+```
+
+- `Report().CodeBytes()` describes the body only and excludes the padding.
+- Local relocations, the callable entry, cache publication and Go text metadata use the shifted body. Offsets within the body, including a [frame table](../advanced/frame-tables.mdx)'s, do not change.
+- `TargetSpec.LoopAlignment` (16 by default) is relative to the body start, so a hardened entry, which is only 16-byte aligned, does not guarantee absolute 32- or 64-byte loop alignment.
+- Repeated `Bind` calls choose placement independently. Registered-frame and `Func` lifetime rules are unchanged.
+- `Bytes` and `LinkAt` have no mapping to randomize. If you map raw bytes yourself, request placement in `execution.CodeOptions.Harden`; `NewCode` cannot blind or bounds-check raw bytes.
+
+## Bounds edges
+
+`Data.Index` and `IndexedAddress` emit an unsigned bounds comparison and continue only in the in-bounds block. With `Harden`, that edge also clamps the exported index to zero when the comparison fails, with a conditional select (`CMOV` on x86, `CSEL` on arm64, `ISEL` on POWER). The bounds comparison and the address calculation use the same normalized index. A paired 386 index clamps both words. Constant array bounds keep the clamp too, and hardened comparisons set their own flags instead of reusing arithmetic carry flags.
+
+Every hardened control label, including internal predicate and edge labels, also begins with the target's speculation barrier. That covers nil and zero-length inputs, which have no valid element at index zero, and general predicate shapes. The clamp is an additional dependency; it is not used alone to claim protection for an empty backing store. The architectural failure edges and checked-borrow lifetimes stay mandatory.
+
+The clamps and blinded comparisons borrow three saved registers: EAX, ECX and EDX on x86, X0 to X2 on arm64, and r3 to r5 on POWER. A hardened function with a [checkpoint](../advanced/checkpoints.mdx) has a speculation barrier at each checkpoint's second return.
+
+Hardening makes code larger. For a bounds-checked slice lookup:
+
+```text
+amd64:   33 bytes unhardened, 124 bytes hardened
+arm64:   40 bytes unhardened, 180 bytes hardened
+```
+
+## Other effects
+
+- `Func.SkipDeadVarInitializers` is ignored when `Harden` is set.
+- A hardened Go-managed function that calls C with stack-derived arguments takes a fresh buffer for each call, instead of one from the pool.
+- A `Switch` always lowers to a compare tree: `MinJumpTableRanges` and `MinValueTableCases` have no effect, because an indirect jump is what branch-target injection steers. `PreferSelectReturns` is off as well. See [tuning](./tuning.mdx).
+- `compile.Emitter` uses the same control-flow path as `Lower`.
+
+## Choosing to harden
+
+Harden code that handles attacker-influenced indices or embeds attacker-influenced constants, such as a JIT for a scripting language or a bytecode format loaded from untrusted sources. Leave it off for code you generate from trusted input and run in a closed system, where the larger code and the extra work per bind gain nothing.
+
+Whatever you do, keep the [safety contracts](../reference/safety.mdx): hardening does not make an untrusted program safe to run.

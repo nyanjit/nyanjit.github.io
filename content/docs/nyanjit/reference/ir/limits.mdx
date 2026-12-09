@@ -1,0 +1,40 @@
+---
+title: Backend limits
+description: The numeric limits lowering enforces, how it reports them, and what a front end can do about each.
+---
+
+Lowering reports numeric limits as `*compile.LimitError{Kind, Needed, Limit, Arch, Detail}`, which wraps `ErrBackendLimit`. `Needed` may be a lower bound, and 0 means unknown, for `Limit` as well.
+
+| Kind | What it counts | What a front end can do |
+|---|---|---|
+| `LimitSpillWords` | Spill storage in words, including the homes reserved for Vars and parameters and the stack areas. The limit is 4,096 words. | Split the function. Shorten live ranges, for example by ending scopes or recomputing values. Use fewer or smaller Vars. |
+| `LimitFrameBytes` | A stack frame's bytes, for example a Go-managed frame above the 1 MiB split-frame bound, stack areas included, the stack of a `ContextNative` function with `OpStorePointer` above 464 bytes on arm64 or 576 on amd64, or an arm64 checkpoint frame. | Reduce spills, outgoing call space and stack areas, or use another context. |
+| `LimitPredicateNodes` | A branch predicate's expanded nodes, and a switch's cases (`MaxPredicateNodes`, 16,384 per predicate or switch and per program). | Split the condition across several branches, or compute part of it as a value. Split a large switch into a switch on the high part of the selector and switches on the low part. |
+| `LimitBranchRange` | A branch or literal-pool displacement beyond the instruction's reach (arm64 literals; control branches on some targets). | Split the function into smaller ones. |
+| `LimitArguments` | Entry parameters, raw-IR label parameters, or an outbound call's arguments. Both tiers report the same counts. | Pass extra values through memory, or split the call. |
+| `LimitCrossBlockValues` | The work of carrying values across blocks (see [The dominance rule](./control-flow.mdx#the-dominance-rule)): one unit per block a value is live into, plus one per edge into that block. A value a switch passes to a successor only because another successor needs it counts one unit. The limit is 8 per instruction of the lowered program plus 65,536. | Keep long-lived state in a Var, or pass fewer values through long chains of blocks. |
+
+Limits without a number return `ErrBackendLimit` itself, for example an operation a target cannot lower.
+
+## Argument counts
+
+| Limit | Value |
+|---|---|
+| Entry parameters | At most `abi.MaxArgumentsFor(arch)`: 6 on amd64 and 8 elsewhere. |
+| C calls | The same as entry parameters, and one fewer for a Go-managed C call with float passing. A tail call has the same limit and, on 386, at most as many argument words as the entry's parameters. |
+| Float arguments | At most 8 marked arguments per call or entry, within the counts above. |
+| Go calls | `abi.MaxGoCallArgumentsFor(arch)`: 7 on amd64, 9 on 386, arm64 and riscv64, 12 on ppc64le, and 16 on loong64. |
+| System calls | 6 arguments. |
+| Label parameters | Up to 4,096 words. |
+
+## Cross-block values
+
+The cross-block values that lowering carries in label parameters and edge arguments may total at most 8 units per instruction of the lowered program (after Var promotion and switch lowering, which can add instructions) plus 65,536, reported as `LimitCrossBlockValues`. A value live through many blocks costs one unit per block and one per edge into it. A value a switch passes to a successor only because another successor needs it costs one unit.
+
+## Frames and the stack budget
+
+A frame and its outgoing call space above `StackPolicy.BytesAvailable` return an error wrapping `ErrStackRequired` that names both, for example "call frame 4160 exceeds the 4000 bytes StackPolicy.BytesAvailable allows", at both tiers. Every target bounds a frame at 1 MiB, and the 4,096 spill words bound a function's spills and stack areas well below that.
+
+A frame above 4096 bytes probes the stack as it opens, at both tiers and in every context. It stores at most 4096 bytes below the lowest address it has touched (on riscv64 and loong64 first 2032 bytes below the entry, then every 4064 bytes), down to its bottom, with the stack pointer unchanged, and then moves the stack pointer once. An overflow of a thread stack, or of a `CheckpointStart` stack with a guard, therefore faults in a guard of 4 KiB or more instead of writing below it. Frames of 4096 bytes or less have no probes. `Bind` accepts `ContextForeign` frames up to 1 MiB.
+
+See [Hardening](../../compiler/hardening.mdx) and [Safety and trust model](../safety.mdx) for how stack limits interact with the contexts.

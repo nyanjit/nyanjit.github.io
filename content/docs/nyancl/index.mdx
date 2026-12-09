@@ -1,0 +1,81 @@
+---
+title: Overview
+description: NyanCL compiles small tensor kernels and runs them from Go on the CPU, with opt-in CUDA and ROCm backends.
+---
+
+NyanCL is a kernel compiler and runtime for Go programs. You write a kernel in a small C-like language, bind Go slices to its buffers and run it. The CPU is the default target, and CUDA and ROCm GPUs are opt-in. The same kernel source, command and result handling work on every backend.
+
+```go
+err := cl.Open(ctx, func(ctx context.Context, factory cl.SessionFactory) error {
+    session, err := factory(nil, nil) // nil, nil selects the built-in CPU
+    if err != nil {
+        return err
+    }
+    return session.Execute(ctx, cl.Command{
+        Kernel: cl.Kernel{Source: source},
+        Count:  len(out),
+        Uint:   map[string][]uint32{"A": a, "B": b, "C": out},
+    })
+})
+```
+
+The Go package is `github.com/nyanjit/nyancl`, and its package name is `cl`. A command-line tool, `nyancl`, runs a kernel against JSON buffers without writing any Go.
+
+## What it does
+
+- **Runs kernels.** A kernel describes one block of work. A launch grid repeats it over your data, and masks keep the last, partial block safe. Kernels work on unsigned 32-bit integers, FP32 matrices and packed or mixed-precision tensors. See [Kernels and commands](./guides/kernels-and-commands.mdx).
+- **Reuses work.** Prepare a kernel, a graph or a whole tensor program once and run it many times. Fixed weights stay resident, and a plan can carry state from one call to the next. See [Prepared plans](./guides/prepared-plans.mdx) and [Tensor programs](./guides/tensor-programs.mdx).
+- **Varies shapes without recompiling.** A tensor program declares independent dimensions, so one prepared program handles a changing batch size, matrix shape or particle count.
+- **Stores data in compact formats.** FP16, BF16, FP8, FP4, MXFP4 and NVFP4 inputs and outputs are supported. Arithmetic stays in FP32. See [Typed storage](./guides/typed-storage.mdx).
+- **Chooses where work runs.** A session owns a set of named devices. You pin work to one, or give the session a policy that picks one. See [Sessions and placement](./guides/sessions-and-placement.mdx).
+- **Handles cleanup and cancellation.** One supervisor scope owns every session you open, drains work and closes everything when the callback returns. See [Cancellation and interrupts](./guides/cancellation.mdx).
+
+## How the pieces fit
+
+1. A **kernel** is source text plus a launch grid and integer constants. A **command** pairs a kernel with the buffers it reads and writes.
+2. A **tensor program** connects several operations through named tensors. It can keep state between calls and publishes only the results you ask for.
+3. A **session** owns execution resources. A factory function creates sessions from a **topology**, a set of named devices, and an optional placement policy.
+4. `Session.Execute` runs one command synchronously. `Session.Prepare` and `Session.PrepareProgram` return a plan that you run repeatedly.
+
+## Backends
+
+| Backend | How to select it | Needs |
+|---|---|---|
+| CPU | The default, `factory(nil, nil)` | Nothing beyond Go. Linux amd64 and arm64 use SIMD code, and 386 uses a scalar evaluator. |
+| CUDA | Build with `-tags cuda`, pass `cuda.Device{}` in the topology | An NVIDIA driver, NVRTC and compute capability 7.5 or newer. See [CUDA](./guides/cuda.mdx). |
+| ROCm | Build with `-tags rocm`, pass `rocm.Device{}` in the topology | The HIP runtime and HIPRTC. See [ROCm](./guides/rocm.mdx). |
+
+A backend that is not built in, or a device that is not present, returns an error. NyanCL never falls back to the CPU on its own.
+
+## Relationship to NyanCC, NyanJIT and Nyanfer
+
+NyanCL does not contain a code generator of its own. On the CPU it generates vector C code, compiles it with [NyanCC](/nyancc) and lets [NyanJIT](/nyanjit) produce the machine code, so SIMD kernels run in process with no external compiler. On a GPU it generates CUDA or HIP source, or PTX, and compiles it at run time with NVRTC or HIPRTC. The GPU libraries are loaded on demand, so building NyanCL needs no CUDA or ROCm SDK.
+
+[Nyanfer](/nyanfer), a Go inference engine for local language models, builds on NyanCL for all of its numerical work.
+
+<Callout type="warn" title="Pre-release">
+NyanCL has no public repository and no tagged release yet. You build it from source checkouts that sit next to NyanCC and NyanJIT. See [Installation](./installation.mdx). APIs can still change.
+</Callout>
+
+## Where to go next
+
+<Cards>
+  <Card title="Installation" href="/nyancl/installation">
+    Lay out the source checkouts and check the build.
+  </Card>
+  <Card title="Quick start" href="/nyancl/quick-start">
+    Add two vectors from the command line and from Go.
+  </Card>
+  <Card title="Kernels and commands" href="/nyancl/guides/kernels-and-commands">
+    Launch modes, grids, masks and the fields of a command.
+  </Card>
+  <Card title="Tensor programs" href="/nyancl/guides/tensor-programs">
+    Chain operations, keep state and vary shapes.
+  </Card>
+  <Card title="Sessions and placement" href="/nyancl/guides/sessions-and-placement">
+    Select a device, pin work and share buffers.
+  </Card>
+  <Card title="CLI reference" href="/nyancl/reference/cli">
+    Every flag of the nyancl command.
+  </Card>
+</Cards>

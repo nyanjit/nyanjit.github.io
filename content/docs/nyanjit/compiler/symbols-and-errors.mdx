@@ -1,0 +1,202 @@
+---
+title: Symbols, relocations and errors
+description: Supply addresses at bind or compile time, link bytes yourself, and handle the errors the compiler returns.
+---
+
+## Symbols
+
+`b.Symbol(name)` is a native-width value whose number is supplied later. Use it for the address of a C function, a Go function, a data table, or any constant you want to choose after the program is built. There are two ways to supply it.
+
+### At bind or link time
+
+```go
+b := nyanjit.NewBuilder()
+b.Return(b.Add(b.ParamNative(), b.Symbol("k")))
+program, err := b.Finish()
+// ...
+unit, err := compile.Lower(target, program, compile.Func{ABI: abi.C})
+template, err := unit.Template()
+
+code, err := template.Bind(execution.Symbols{"k": 7}) // patches the relocations
+r, _ := code.Call(1)                                  // 8
+code2, err := template.Bind(execution.Symbols{"k": 100})
+r, _ = code2.Call(1)                                  // 101
+```
+
+The compiler emits a fixed-size load for each use and records a relocation. Binding patches those loads. One template can therefore be bound to different addresses without lowering again.
+
+- A symbol without a binding returns an error matching `compile.ErrUnboundSymbol`.
+- A binding must be nonzero. Zero returns `compile.ErrInvalidFunction`; use a literal `Const(0)` for the number zero.
+- `nyanjit.Compile` takes no bindings, so a program with a `Symbol` must go through `Lower`, `Template` and `Bind`, or use compile-time constants.
+- Inline math such as `FSin` uses a built-in table symbol (`ir.MathPi4Symbol`) that NyanJIT resolves itself. You do not bind it.
+
+### At compile time
+
+```go
+unit, err := compile.Lower(target, program, compile.Func{
+	ABI:       abi.C,
+	Constants: map[string]uint64{"k": 7},
+})
+```
+
+`Func.Constants` substitutes the value before lowering. The generated code can then specialize on it, for example with an immediate operand or a folded address. For the program above on arm64 the listing becomes:
+
+```asm
+0000  add X0, X0, #7
+0004  ret
+```
+
+and the template has no relocations left. The rules:
+
+- When `Constants` is not empty it must bind every symbol the program uses, other than built-in math constants. A missing one returns `ErrUnboundSymbol`.
+- Every entry must name a symbol the program uses. An extra one returns `ErrInvalidFunction`.
+- Leave `Constants` empty to bind at `Bind` or `LinkAt` time instead.
+
+Pick compile-time constants for values that are fixed for the life of the code and benefit from specialization. Pick bind-time symbols when one template serves several bindings.
+
+## Relocatable bytes
+
+`Template.Relocations()` returns an independent copy of the unresolved records:
+
+```go
+for _, r := range template.Relocations() {
+	fmt.Println(r.Symbol, r.Offset, r.Encoding)
+}
+```
+
+Each `machine.Relocation` names a symbol (or, for code-local references, a `TargetOffset`), the byte `Offset` to patch and the `Encoding` of the load. A relocation that refers to the code's own mapping, such as a 386 floating-point literal or the address of an embedded table, needs the final address (`NeedsCodeBase`).
+
+To get linked bytes without mapping them:
+
+| Method | When |
+| --- | --- |
+| `Bytes(symbols)` | The code does not depend on its own address. Returns `compile.ErrCodeBaseRequired` otherwise (on 386). |
+| `LinkAt(symbols, base)` | You know the address the bytes will run at. You must place the bytes at `base` without moving them. |
+
+Neither takes a share of the program's finalizers, so keep the program and the resources it references alive while the bytes may run. To produce code for another process, such as an executable file, lower with `compile.ContextExternal`. [`examples/elfwrite`](https://github.com/nyanjit/nyanjit/blob/main/examples/elfwrite/main.go) writes a standalone Linux executable that way.
+
+### Direct calls in object code
+
+By default a call to a symbol loads its address into a register and calls through it. For an object or executable file you often want a direct call that a linker patches. Set `compile.Func.PCRelativeSymbols` to true on a `ContextExternal` function and pass the bare symbol to the call:
+
+```go
+f := compile.Func{
+	ABI:               abi.C,
+	Context:           compile.ContextExternal,
+	Stack:             compile.StackPolicy{Practice: abi.StackPlatform, BytesAvailable: 4096},
+	PCRelativeSymbols: true,
+}
+b := nyanjit.NewBuilderFor(target, f)
+b.Return(b.CastNative(b.CallC(b.Symbol("mix"), b.ParamNative())))
+```
+
+- Direct calls exist on arm64, amd64 and 386. arm64 also emits a direct branch for a C tail call. Loading a function pointer from a symbol slot still gives an indirect call, and other architectures keep their usual call sequences.
+- The option requires `ContextExternal`, otherwise `Lower` and `NewStream` return `ErrInvalidFunction`.
+- Only the baseline engine emits direct calls. If lowering would need the SSA pipeline, it returns `ErrUnsupported`.
+- `Template.Bytes` with nonzero bindings leaves the displacement fields zero for the linker, and `Template.Relocations()` locates them:
+
+| Encoding | `Offset` | Displacement |
+| --- | --- | --- |
+| `machine.RelocARM64Branch26` | Start of the `BL` or `B` | Signed 26-bit word displacement from the instruction |
+| `machine.RelocAMD64PCRel32`, `machine.Reloc386PCRel32` | Start of the four-byte field | Signed byte displacement from the end of the field |
+
+- `Template.LinkAt` resolves the branches for a known load address. It returns `backend.ErrInvalidFunction` when a target is out of reach (plus or minus 128 MiB on arm64, 2 GiB on x86) or misaligned.
+- `Bind` and `BindIn` return `execution.ErrInvalidCodeOptions` for a template with direct branch relocations, so leave the option off for code you bind and run in this process.
+
+## Errors
+
+Every error is a wrapped sentinel, so test with `errors.Is`, and use `errors.As` to read details. Messages are for people; their wording is not part of the API.
+
+### Sentinels
+
+| Error | Meaning |
+| --- | --- |
+| `compile.ErrInvalidFunction` | Misuse or an invalid program: an unbound label, an open scope, a value used outside its scope, a bad `Target`, `Context` or constant. A validation failure also matches it when it comes from `Lower`. |
+| `compile.ErrUnsupported` | The platform, tier or construct is not implemented, such as an unknown architecture or an operation a context cannot lower. The message names what was refused and ends with `nyanjit: unsupported`. Native execution on an unsupported host also matches it. |
+| `compile.ErrBackendLimit` | The program does not fit the target. A numeric limit is a `*compile.LimitError`. |
+| `compile.ErrCPUUnsupported` | A CPU requirement exceeds what the host verifies. It also matches `ErrBackendLimit`, for compatibility. |
+| `compile.ErrUnboundSymbol` | A symbol has no binding or compile-time constant. |
+| `compile.ErrCodeBaseRequired` | `Bytes` was asked for code that needs its final address. Use `LinkAt` or `Bind`. |
+| `compile.ErrExternalCallOnly` | The function calls out, or makes system calls, in a context that cannot, or you tried to `Bind` a `ContextExternal` template. |
+| `compile.ErrUnsupportedABI` | The context does not accept the ABI, for example a Go-ABI entry in `ContextForeign`. |
+| `compile.ErrStackRequired` | The function needs a platform stack frame: call it with `abi.StackPlatform`. |
+| `compile.ErrPointerMapsRequired` | A Go-managed function must set `AssumePointerFree`. |
+| `compile.ErrUnsupportedStackRole` | `StackPolicy.Pointer` is not `abi.StackPointerReserved`. |
+| `execution.ErrInvalidCodeOptions` | `Bind` or `BindIn` of a template with direct branch relocations, or a `BindGroup` member that cannot join. See [direct calls](#direct-calls-in-object-code). |
+| `execution.ErrClosed`, `ErrArity`, `ErrResultWidth`, `ErrSignature`, `ErrArgumentType`, `ErrArenaFull` | Run-time errors from `Code`, `Arena` and `Words`. |
+
+### Which call returns what
+
+| Call | Typical errors |
+| --- | --- |
+| `NewTarget` | `ErrUnsupported` (unknown architecture, no baseline engine), `ErrInvalidFunction` with `abi.ErrInvalidSpec` (bad CPU profile, tier or loop alignment), `ErrBackendLimit` (unusable vector extension), `ErrCPUUnsupported`. |
+| `Builder.Finish` | The first construction error, wrapping `ErrInvalidFunction`. A `*compile.LimitError` for limits the Builder checks itself (entry parameters, call arguments, predicate size). The Builder defers errors, so check once at `Finish` or `Lower`. |
+| `ir.Seal`, `ProgramBuilder.Seal` | A `*ir.ValidationError` wrapping `ir.ErrInvalidProgram`, or `ir.ErrPredicateLimit`. |
+| `compile.Lower`, `Stream` | `ErrInvalidFunction` for a bad `Func` setting (`PCRelativeSymbols` outside `ContextExternal`, a switch threshold or `LateBlockSearchDepth` below the allowed minimum). The context checks (`ErrExternalCallOnly`, `ErrUnsupportedABI`, `ErrStackRequired`, `ErrPointerMapsRequired`), invalid constants (`ErrUnboundSymbol`, `ErrInvalidFunction`), programs beyond the target (`ErrBackendLimit`) and constructs it does not lower (`ErrUnsupported`). |
+| `Unit.Template` | The managed-frame limit (`ErrBackendLimit`) and host requirements (`ErrUnsupported`, `ErrCPUUnsupported`). |
+| `Template.Bind`, `BindIn` | `ErrUnboundSymbol`, `ErrExternalCallOnly`, a `ContextNative` frame over the stack limit (`ErrBackendLimit`), `execution.ErrArenaFull`, `execution.ErrClosed`. |
+| `execution.BindGroup` | `execution.ErrInvalidCodeOptions`, naming the member and why it cannot join: it is not a `ContextGoManaged` template, or there is no split prologue in this build. |
+
+### Validation errors
+
+A failed validation is a `*ir.ValidationError`:
+
+```go
+var ve *ir.ValidationError
+if errors.As(err, &ve) {
+	fmt.Printf("instruction %d (%s): %s\n", ve.Index, ve.Op, ve.Rule)
+}
+```
+
+`Index` is the offending instruction. For a program from `ir.ProgramBuilder` it is the builder's own ID, before layout renumbers. `Index` is -1 when the rule concerns a step, label, scope or Var, and `Rule` then names it. The error wraps `ir.ErrInvalidProgram`, and `Lower` also returns it as `ErrInvalidFunction`. For a Stream, the index is program-wide.
+
+### Limit errors
+
+When a backend limit has a number, the error is a `*compile.LimitError` that wraps `ErrBackendLimit`:
+
+```go
+var le *compile.LimitError
+if errors.As(err, &le) {
+	fmt.Printf("%s: needs %d, limit %d\n", le.Kind, le.Needed, le.Limit)
+}
+```
+
+| `Kind` | Limit |
+| --- | --- |
+| `LimitArguments` | Entry parameters and outbound call arguments. The same in both tiers and from `compile.PreflightCall`. |
+| `LimitSpillWords` | Spill storage, in words (4,096 at most). |
+| `LimitFrameBytes` | A stack frame above the target's limit, such as a Go-managed frame above 1 MiB or a `ContextNative` function that stores Go pointers. |
+| `LimitPredicateNodes` | A branch predicate's expanded size (16,384 nodes, `ir.MaxPredicateNodes`). |
+| `LimitBranchRange` | An arm64 branch or literal-pool load beyond its reach. |
+| `LimitCrossBlockValues` | The work of carrying values across blocks: at most 8 units per instruction plus 65,536. |
+
+`Needed` can be a lower bound when counting stopped at the limit, and zero means unknown. Use the numbers to split a function or move values out of registers, then compile again. A baseline-tier limit can also mean the function fits at `TierOptimized`; see [tiers](./tiers.mdx#falling-back).
+
+A frame that exceeds the stack limit at `Bind` returns an error matching `ErrBackendLimit` without a `LimitError`.
+
+### A handling pattern
+
+```go
+code, err := nyanjit.Compile(program, spec, f)
+switch {
+case err == nil:
+	// use code
+case errors.Is(err, compile.ErrCPUUnsupported):
+	// the host lacks a required CPU feature: lower for a baseline CPU
+case errors.Is(err, compile.ErrBackendLimit):
+	var le *compile.LimitError
+	if errors.As(err, &le) {
+		log.Printf("limit %s: %d > %d", le.Kind, le.Needed, le.Limit)
+	}
+case errors.Is(err, compile.ErrUnsupported):
+	// not implemented here: use another tier, context or an interpreter
+case errors.Is(err, compile.ErrInvalidFunction):
+	// a bug in the generator or in the program it was given
+default:
+	return err
+}
+```
+
+Check `ErrCPUUnsupported` before `ErrBackendLimit`, because it matches both.
+
+An error that matches none of the sentinels and says `internal error` means the encoder was handed an operand it cannot encode for a valid program. That is a bug in NyanJIT, not a limit of your function, so splitting the function does not help. Report it with the program that triggers it.

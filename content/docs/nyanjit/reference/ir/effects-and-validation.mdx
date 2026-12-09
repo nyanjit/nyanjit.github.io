@@ -1,0 +1,77 @@
+---
+title: Effects and validation
+description: Which instructions keep their order, what selection may do to pure ones, and what validation checks.
+---
+
+## Ordered instructions
+
+Ordered instructions execute in instruction order relative to each other. Lowering never removes them, even when their result is unused. They are:
+
+- `OpGet` and `OpSet`;
+- `OpScopeEnter` and `OpScopeLeave`;
+- every load and store, including `OpVLoad` and `OpVStore`;
+- the atomic operations and `OpFence`, even when their result is unused;
+- `OpPrefetch` and `OpHint`;
+- the access that ends a `TermAccess` segment (see [Faulting accesses](./memory.mdx#faulting-accesses)), like any load or store;
+- `OpSyscall`, `OpCallC` and `OpCallGo`, and the call of a `TermTailCall`, which follows every ordered instruction of its block;
+- `OpCheckpoint` and `OpCheckpointStart`, which write their record, and the transfer of a `TermResume`, which follows every ordered instruction of its block. An `OpCheckpoint` is at least as strong as a call: it reads and writes memory and clobbers every register, and code after it may run again (see [Checkpoints](./runtime-operations.mdx#checkpoints)).
+
+Loads are ordered too, so a load after a store to the same address sees the store.
+
+## Pure instructions
+
+Every other instruction is pure. A pure instruction is evaluated at some point after its operands and before its first use. Pure instructions whose results are unused are not evaluated. Selection may also:
+
+- duplicate or rematerialize them, for example by reloading constants in later blocks;
+- fold them into users: constants into immediates, `OpAddScaled` into addressing modes, and literal comparison operands into predicate immediates;
+- contract `FMul` and `FAdd` when `Contract` permits.
+
+For defined inputs, these transformations are unobservable except for floating-point status flags and for a callee that changes the floating-point environment. `DivisionUnchecked` requires the caller to exclude its exceptional inputs (see [Division semantics](./integer.mdx#division-semantics)), and those inputs may trap. Pure arithmetic is not ordered with respect to calls.
+
+`CallEffect` memory flags (`MayReadMemory`, `MayWriteMemory`) describe the callee, for reports and register planning. They do not relax ordering: calls stay ordered with all memory operations.
+
+## Snapshots
+
+`OpGet` returns a snapshot. It is an ordinary value, and a later `OpSet` does not change it.
+
+## Validation
+
+`Program.Validate`, and through it `Seal` and `SealOwned`, checks everything in this specification that is independent of the target:
+
+- field usage;
+- widths and types;
+- operand references and the [dominance rule](./control-flow.mdx#the-dominance-rule);
+- control structure;
+- label parameters and edge arguments;
+- predicates;
+- scopes and Vars;
+- call effects;
+- stack areas: each area's size and alignment, their total, and each `OpStackAddress` index and width;
+- atomic memory orders, and the address and operand widths of atomics;
+- checkpoints: operand counts, one pointer width (native, 32 or 64 bits), and a key that is not an `OpConst`;
+- frame values: no operands and a native, 32-bit or 64-bit width;
+- faulting accesses: a `TermAccess` segment is nonempty and ends with a plain load or store (not an atomic or `OpStorePointer`), its `OtherArgs` do not pass the access's value, `To`'s block has exactly one incoming edge, differs from `Other`'s and is not the entry, and the access's value is used only in blocks `To`'s block dominates. `OpFaultAddress` has a native, 32-bit or 64-bit width, comes first in its block after any `OpLabelParam`, needs `Control`, and only fault edges enter its block, which is not the entry;
+- hints: `OpHint` has `Imm` of `HintSpinPause` or `HintNop` and no other field;
+- native values: where they are accepted, native only with native, shift counts below 32, and `HostPointerBits` of 0, 32 or 64.
+
+### Validation errors
+
+- An invalid program returns an `*ir.ValidationError{Index, Op, Rule}`, which wraps `ErrInvalidProgram`.
+  - `Index` is the offending instruction, or -1 when the rule concerns a control step, label, scope or Var.
+  - `Op` is that instruction's opcode.
+  - `Rule` describes the broken rule. Its wording is not part of the API.
+- Predicates above the node budget return an error wrapping `ErrPredicateLimit` instead.
+
+### After validation
+
+Compiler entry points accept only validated programs. Target-specific rules are checked when lowering, which can return `ErrBackendLimit`, a `compile.LimitError`, `ErrUnsupported` or `ErrCPUUnsupported`. These rules include:
+
+- an `Effect` that must match the target convention, at most 8 `WordFloat` entry parameters and no `WordPointer` result of a C entry;
+- FMA availability;
+- call and syscall argument limits;
+- immediate ranges;
+- stack area alignment and address width, and the Go-managed rules on returns and calls (see [Memory](./memory.mdx#go-managed-functions));
+- native widths: resolution checks native immediates against 32 bits and `HostPointerBits` against the target, and fixed checkpoint, frame-value and `OpFaultAddress` widths must be the target's pointer width (`ErrBackendLimit`);
+- faulting accesses in a Go-managed function, and accesses that lowering would split (`ErrUnsupported`).
+
+For the full error set and how to match it, see [Symbols and errors](../../compiler/symbols-and-errors.mdx).

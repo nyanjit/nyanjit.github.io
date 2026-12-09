@@ -1,0 +1,111 @@
+---
+title: Calls and system calls
+description: Calling C, Go and the kernel from IR, with signatures, effects, Go pointer rules and tail calls.
+---
+
+| Opcode | Operands | Semantics |
+|---|---|---|
+| `OpCallC` | `Args[0]` = native code address; `Args[1:]` = arguments; optional `Effect`; optional `Signature` | Calls through the platform C ABI and returns the integer result register, or the FP result register for a float result. |
+| `OpCallGo` | `Args[0]` = Go function code pointer; `Args[1:]`; optional `Effect`; optional `Signature` | Calls a Go function through the Go register ABI (ABI0 stack slots on 386), and returns its first result word. |
+| `OpCallResult` | `A` = the call; `Imm` = result index, 1 or more; `Bits` | Result word `Imm` of the `OpCallC` or `OpCallGo` `A`, whose `Signature` lists it. See [Result words](#result-words). |
+| `OpSyscall` | `Args[0]` = system call number; up to 6 more `Args` | Makes a raw Linux system call and returns its result, with errors as negative values. A result of 8, 16 or 32 bits is zero-extended (see [Results and stacks](#results-and-stacks)). |
+
+Call addresses must be valid for the target. A call address is native (see [Native values](./types.mdx#native-values)) or a fixed 64 bits. On 386 a call uses the low 32 bits of a 64-bit address. Native arguments take one register or stack word on every target. On 386, 64-bit arguments take two stack words.
+
+For how to build these calls from the Builder, see [Calling Go](../../builder/calling-go.mdx) and [FFI and system calls](../../builder/ffi.mdx).
+
+## Arguments
+
+- Call arguments are scalars of at most 64 bits, or native.
+- For C calls, 8- and 16-bit `WordUnsigned` values are zero-extended. 32-bit values are extended as the psABI says: loong64 and riscv64 sign-extend them, including unsigned ones. Narrow `WordSigned` values are sign-extended where the psABI has the caller do it (see [Signatures](./signatures.mdx#extension-by-kind)).
+- Go calls and Go-ABI entries on 386 pack adjacent arguments narrower than 32 bits into one stack word, as ABI0 does, in the baseline engine. The SSA pipeline, which places one argument per stack word, returns `ErrBackendLimit` for them (and for several result words on 386), so `TierOptimized` takes them through the engine.
+- An `OpSyscall` on 386 is `INT 0x80`. It passes the low 32 bits of the number and of each argument (`EAX`, then `EBX`, `ECX`, `EDX`, `ESI`, `EDI` and `EBP`), and its 64-bit result (`Bits` 0 or 64) is `EAX` sign-extended, so `-errno` reads as on the 64-bit targets.
+
+## Results and stacks
+
+A call's `Bits` is its result word's width. The Builder's `CallC` and `CallGo` emit 64-bit results (`Bits == 0`), and `Call` emits the width of the signature's result word. An integer result of 8, 16 or 32 bits, of a call or a system call, is the low `Bits` bits of the result, zero-extended, whatever its kind and whatever the callee left above them. Calls need a platform stack (`abi.StackPlatform`).
+
+## Result words
+
+Every further result of a call has an `OpCallResult` directly after the call, in index order (the call is result 0), in its block. It is kept even when unused. A narrow integer result is its low bits, zero-extended. A `WordFloat` one is its bit pattern.
+
+A Go helper that returns a string, a slice, an interface or a struct returns that value's words, in Go's register order. An interface is two `WordPointer` words.
+
+## Callable Go targets
+
+In `ContextGoManaged`, `OpCallGo` must select from a finite set of constants or symbols, through native-width casts, `OpSelect`, or scalar Vars. The proof includes every Var initializer and assignment, including unreachable or later assignments.
+
+`Bind` checks every candidate entry. A candidate is an ordinary Go function, or the exact entry of a bound Go-ABI `ContextGoManaged` `Code` (an `EntryAddress`, or a member of the same `execution.BindGroup`, by its name), which checks the goroutine stack itself. Parameters, loads, arithmetic, label parameters, interior PCs and other generated entries cannot supply callable targets. See [Safety and trust model](../safety.mdx).
+
+## Split prologues
+
+Every `ContextGoManaged` function begins with Go's split prologue at both tiers. At SP delta zero it compares its frame with `g.stackguard0` and, when the goroutine stack cannot hold the frame and Go's 800-byte nosplit allowance below it, branches to an out-of-line slow path. That path:
+
+1. stores its register arguments to the caller's spill area in Go's layout (each at its natural size and alignment, in order; 386 passes none in registers);
+2. calls `runtime.morestack_noctxt`;
+3. loads the arguments again and restarts at the entry.
+
+The registered frame is `goregister.Frame.Splittable`, so its size is bounded only by `StackPolicy.BytesAvailable`, the spill words and a 1 MiB sanity bound. Recursion through `OpCallGo` grows the goroutine stack as Go code does.
+
+<Callout type="warn" title="Verified Go releases">
+  The split-prologue protocol is verified for Go 1.26 and 1.27 only. Built with another Go release, or with the `nyanjit_no_split_prologue` build tag, Go-managed functions keep their behavior without it: no stack check, frames limited to 640 bytes (240 on 386, a `*LimitError` from `Template`), and generated entries rejected as `OpCallGo` targets. `execution.BindGroup` then returns `ErrInvalidCodeOptions`, naming the member and saying why.
+</Callout>
+
+`Bind` checks that each call's `Signature` (or the one derived for a call without one) equals a generated target's entry Signature, word by word, kinds and widths included. It refuses a generated target whose `WordPointer` parameter is live across a call (see below), which a generated caller cannot root.
+
+## Go pointers
+
+A `ContextGoManaged` function's frame has no pointer map, and nothing roots a Go pointer only it holds. Lowering (both tiers) therefore treats a value as pointer-bound when it is any of these:
+
+- a `WordPointer` result of an `OpCallGo` (the call or an `OpCallResult`);
+- a value that flows from one through `OpSelect`, label parameters, Vars, casts, `OpAdd`, `OpSub` and `OpAddScaled`;
+- a value that reaches a `WordPointer` word of an `OpCallGo` argument or of a return through `OpSelect`, label parameters, Vars and casts.
+
+Constants are never pointer-bound.
+
+Lowering returns `ErrUnsupported`, naming the value, when a pointer-bound value is any of these:
+
+- live across any call or system call;
+- stored by a plain store (`OpStorePointer` stores Go pointers);
+- set in a Var or exported from a scope in a function that calls;
+- passed to `OpCallC`, a system call or a tail call;
+- passed or returned at a word that is not a `WordPointer`.
+
+A pointer obtained and returned or passed on with no call in between is safe. No collection runs while generated code holds it, except at an async-safe point (see [Scopes](./scopes-and-variables.mdx#scopes)), where the collector scans the registers and the frame conservatively, and the caller's frame has the maps.
+
+`WordPointer` entry parameters, and what flows from them, are rooted by the caller (`Code.Func`'s wrapper, `execution.Words`) and exempt. One that is live across a call makes `Bind` refuse the entry as a generated `OpCallGo` target.
+
+## Signatures and float passing
+
+A call's `Signature` (`*abi.Signature`; see [Signatures](./signatures.mdx), and `Builder.Call`) describes its boundary. Nil passes every argument as a `WordUnsigned` word at its width and returns one `WordUnsigned` word of the call's `Bits`, which is what `CallC` and `CallGo` emit. A `WordFloat` word travels in a floating point register. The IR stays untyped: a float word is the IEEE bit pattern, and lowering converts at the boundary to the target's representation (riscv64 NaN-boxes binary32, ppc64le holds it in double format). The entry's `Program.Signature` describes the generated function's own parameters and results the same way. `Imm` is 0.
+
+- Validation requires:
+  - one word per argument of the argument's width;
+  - at most 32 result words, of which the first has the call's `Bits`, and an `OpCallResult` for each further one;
+  - at most one result word, or a 128-bit integer's two halves, on `OpCallC`;
+  - no `WordPointer` on `OpCallC`.
+
+  With no result word the call's value is unspecified, and validation rejects a use of it. Other opcodes, `OpSyscall` included, take no `Signature`.
+- Lowering applies the result limits of [Signatures](./signatures.mdx#several-result-words). A Go-managed C call goes through the gateway, which returns one word, so its 128-bit result is `ErrBackendLimit`.
+- Integer and float arguments take their own register sequences, except that a ppc64le C float argument skips its positional GPR. On 386 every argument stays in stack words, and only a C result changes, arriving in x87 `ST(0)`.
+- **386 x87.** `FLD` turns a signaling NaN into a quiet NaN, so a 386 C float result (of a call, or of a C entry) is the one exception to bit-exact float passing, in line with "NaN payloads are target-dependent".
+- A signature describes a prototyped callee. For a variadic C callee, amd64 sets `AL` to the number of XMM argument registers used, so variadic `double`s passed as `WordFloat` words are correct there. On riscv64 and loong64 a variadic `double` travels in integer registers: pass it as a `WordUnsigned` word. ppc64le passes variadic floats in both register files, so pass them as `WordUnsigned` words there too.
+- At most 8 arguments may be `WordFloat` words, within the target's argument count (see [Backend limits](./limits.mdx#argument-counts)). No argument is passed on the stack except on 386.
+- A Go-managed C call with float passing goes through a generated adapter, so it takes one argument fewer than an integer one.
+
+## Effects
+
+An `abi.CallEffect` replaces the conservative effect the ABI would otherwise assume. It may narrow the clobbered registers and the memory effects, and it must include every transitive callee's effects.
+
+- Validation requires a `FunctionCall` effect for the call's ABI, naming an architecture, with no number register, describing each result word the call has, and clobbering each result register (an FP one for a float result). An effect whose `Signature` lists words must list the call's signature (derived when the call has none). An effect without one fits only a call without `WordFloat` words and of one result word.
+- Lowering rejects an effect that differs from the selected target's convention. `Builder.CallWithEffect` takes the call's convention and signature from the effect.
+- An effect may also widen the clobbers to registers the C convention preserves. A C-ABI function then saves and restores them in its frame, at both tiers.
+- Lowering returns `ErrInvalidFunction`, naming the call and the register, for an effect that clobbers a register a call may not change, at every tier and in every context: the stack pointer, the thread and global pointers, g, the frame pointer and the registers lowering reserves (amd64 RSP, RBP and R14; 386 ESP and EBP; arm64 SP, X28 and X29; riscv64 X2, X3, X4, X8, X9 and X27; loong64 R2, R3, R22, R23, R29 and R30; ppc64le R1, R13, R29, R30 and R31). To call a C function that clobbers one of them, wrap it with `foreign.Wrap`, which saves and restores the preserved registers its effect declares clobbered (see [FFI and system calls](../../builder/ffi.mdx#call-effects)).
+- The 386 C call boundary inherits the thread's x87 precision. Go sets 53-bit precision on 386, so a C library routine that assumes extended precision can compute a different result. For example, the i386 glibc software `fma` can lose low bits on cancellation. If a callee requires extended precision, arrange it in a C wrapper that restores the incoming environment before returning.
+- `OpSyscall` takes no `Effect`.
+
+## Tail calls
+
+`TermTailCall` (see [Blocks and control flow](./control-flow.mdx#terminators)) ends a block with a C call whose result is the function's result. Lowering accepts it only for a `Func` with the C ABI in `ContextForeign` or `ContextExternal`, and returns `ErrUnsupported` otherwise. Its arguments must fit in argument registers. On 386 the callee's argument words must not exceed the entry's own, which it reuses. The interpreter runs it as `OpCallC` followed by a return.
+
+Argument counts are limited per target (see [Backend limits](./limits.mdx#argument-counts)).

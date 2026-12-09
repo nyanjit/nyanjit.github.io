@@ -1,0 +1,552 @@
+---
+title: Implementation-defined behaviour
+description: What NyanCC does for every implementation-defined, unspecified and locale-specific behaviour of C23 Annex J, plus its common extensions, targets and output details.
+---
+
+This page documents what NyanCC does for each item of N3220 Annex J.3 (implementation-defined behaviour), the parts of J.1 (unspecified) and J.2 (undefined) that a program can observe, J.4 (locale-specific behaviour), J.5 (common extensions) and Annex H. The sections follow Annex J. Sections after them cover nyancc-specific topics: targets, predefined macros, feature-test macros, glibc's headers, call frame information and read-only data.
+
+## How to read this page
+
+Each behaviour was checked by running probe programs through both entry ABIs (`-abi c` and `-abi go`, which gave identical results) and, where gcc has an equivalent, comparing with gcc on the same host (Linux aarch64, glibc 2.39). Linux amd64 was run under QEMU and on real x86-64 hardware.
+
+- **Linux arm64** and **Linux amd64** are the verified targets. Where they differ, the entry says so. The other targets (386, riscv64, loong64, ppc64le) are checked by constant evaluation of the front end's data, as noted. macOS and Windows are described under [Targets](#targets) and [Platforms and limitations](./platforms.mdx).
+- **glibc** means the behaviour is that of the host C library, which NyanCC programs call.
+- The program under the JIT driver (`nyancc file.c`) runs in the Go process; executables made with `-o` use the C library directly. They differ only where noted.
+
+Numbers in tables are for arm64 and amd64 unless a column says otherwise.
+
+## J.3.2 Translation
+
+| Item | Behaviour |
+|---|---|
+| Diagnostics | Errors go to standard error as `nyancc: <file>:<line>:<col>: <message>`, where `<file>` is the path as given with exit status 1, and nothing runs. `#warning` prints `<file>:<line>:<col>: #warning text` and translation continues. `#error` is an error. |
+| White space in phase 3 | A comment becomes one space. Runs of white space between tokens are not retained: `#x` on `  a   +   b  ` gives `"a + b"`. |
+
+## J.3.3 Environment
+
+| Item | Behaviour |
+|---|---|
+| Source mapping (phase 1) | Source is UTF-8. A leading byte order mark is skipped, also in included files. CRLF is read as LF. An invalid UTF-8 sequence, a NUL or a lone CR is an error. Latin-1 bytes in a string are an error. |
+| Missing final newline | A non-empty file that does not end in a newline is accepted as if it did (gcc and clang accept it too). The newline is synthesized at an empty location at the end of the file, so no token moves. This holds for the main source, included files (the includer's next line is not joined to the last line of the header) and the library API. A directive, `// c` or `/* c */` on the last line is complete without it. An unterminated block comment, quote or conditional group is still an error. A backslash immediately before the end of the file is a line splice with nothing after it, accepted with the warning `backslash-newline at end of file`. |
+| Freestanding startup (`-ffreestanding`) | An external `_start` taking `(void)` or `(int, char **)` and returning `int` or `void`; otherwise `main`. |
+| Freestanding termination | An `int` return value becomes the exit status; a `void` return exits 0. |
+| Alternative `main` forms | None. Only `int main(void)` and `int main(int, char **)` or compatible spellings. `void main(void)` and `int main(int, char **, char **)` are rejected: `hosted main must have type int (void) or int (int, char **)`. Falling off the end of `main` returns 0. |
+| `argv` | `argv[0]` is the path of the first source file as given on the command line, the rest are the arguments after `--`, and `argv[argc]` is null. |
+| Interactive device | Whatever glibc's `isatty` says for the descriptor. |
+| Threads in a freestanding program | `<threads.h>` is a library header, so a freestanding program may create threads only if it links the host library. Not verified. |
+| Signals and defaults | Linux and glibc: `SIGABRT` 6, `SIGFPE` 8, `SIGILL` 4, `SIGINT` 2, `SIGSEGV` 11, `SIGTERM` 15; `SIG_DFL` 0, `SIG_IGN` 1, `SIG_ERR` -1. `signal`, `raise` and handlers work and return the previous handler. Under the `nyancc` command-line driver SIGABRT keeps its default action: `abort()`, a failed `assert`, `raise(SIGABRT)` and NyanCC's fail-stop guards end the process by SIGABRT (shell status 134), as in a native program. A crash signal in the program (SIGSEGV, SIGBUS, SIGFPE, SIGILL) still prints Go's crash report and exits with status 2. A Go program that embeds NyanCC (`Program.RunMain`, `Program.Call`) keeps Go's signal handling, so an abort there also prints Go's crash report and exits with status 2. `-o` executables use the C library directly. In every mode `signal` and `sigaction` of a hosted program are NyanCC's wrappers (see [Signal safety](../language/signal-safety.mdx)). They install an entry thunk in front of the handler that saves and restores `errno`, and they return the handler the program installed, not the thunk. |
+| `<signal.h>` | Declares `sigaction`, `struct sigaction` (glibc's 152-byte layout), `siginfo_t` (`si_signo`, `si_errno`, `si_code`, `si_pid`, `si_uid`, `si_addr`), the signal-set functions, `sigprocmask`, `sigsuspend`, `sigpending`, `kill`, `pid_t`, the Linux numbers of the POSIX signals and the `SA_*` flags. |
+| Computational-exception signals | None defined by nyancc. Integer division by zero has no signal on arm64 (the result is 0, as with gcc); on amd64 it raises SIGFPE (hardware). |
+| Signals ignored at startup | None beyond what the parent process passed down. |
+| Environment | The process environment; `getenv` is glibc's. There is no `envp` third argument to `main`. |
+| `system` | glibc, `/bin/sh -c`. `system(NULL)` returns 1; `system("exit 3")` returns the wait status 768. |
+
+## J.3.4 Identifiers
+
+| Item | Behaviour |
+|---|---|
+| Extended characters | UTF-8 identifier characters and `\uXXXX` and `\UXXXXXXXX` universal character names are accepted (`café`, `あ`, `é`); a UCN-spelled and a directly spelled identifier are the same. `$` is not an identifier character. |
+| Significant characters | All. Two identifiers differing only at character 101 are distinct; a 70,000-character identifier works. |
+
+## J.3.5 Characters
+
+| Item | Behaviour |
+|---|---|
+| `CHAR_BIT` | 8. |
+| Execution character set | ASCII values for the basic set, UTF-8 for the rest. `'a' == 97`. |
+| Escape values | `\a` 7, `\b` 8, `\f` 12, `\n` 10, `\r` 13, `\t` 9, `\v` 11. `\e` is not accepted (`unknown escape sequence`). |
+| A `char` holding a character outside the basic set | The byte value reinterpreted as `char`: where plain `char` is unsigned (arm64, riscv64, ppc64le) `'\xe9'` is 233, where it is signed (amd64, 386, loong64) it is -23. `-fsigned-char` and `-funsigned-char` change it. |
+| Plain `char` | Follows each architecture's psABI; see [Plain char](#plain-char). |
+| Literal encoding | UTF-8. `sizeof("é") == 3`; `"é"` is `c3 a9`. |
+| Wide literal encoding | `wchar_t` is 32 bits and holds the Unicode scalar value (`L'é' == 233`, `L'😀' == 0x1F600`). It is unsigned on arm64 (`WCHAR_MIN` 0, `WCHAR_MAX` 4294967295) and signed on amd64, as in glibc and gcc. `u'x'` is UTF-16 and `U'x'` UTF-32; `u"😀"` is the surrogate pair `d83d de00`. `wint_t` is `unsigned int` on both. |
+| Source to execution mapping | The identity on UTF-8 (UCNs are encoded). The locale at run time does not affect literals, and the translation-time locale plays no part. |
+| Multi-character `int` constants | The first character is the most significant byte: `'ab' == 24930`, `'abcd' == 1633837924`. A non-ASCII UTF-8 character in a plain constant is its bytes packed the same way (`'é' == 0xC3A9`). Same as gcc. |
+| Wide multi-character constants | The value of the last character: `L'ab' == 98`. |
+| Unrepresentable characters in a string literal | Not applicable: every Unicode character is representable. An invalid UTF-8 byte in the source is rejected. |
+| `__STDC_ISO_10646__` | Not defined. In practice `wchar_t` holds Unicode code points when a UTF-8 locale is active. In the `"C"` locale glibc's `mbstowcs` rejects non-ASCII bytes with `EILSEQ`. |
+
+### Plain char
+
+The signedness of plain `char` is data of the target, not a constant of the compiler:
+
+| Target | Default | Basis |
+|---|---|---|
+| arm64 | unsigned | AAPCS64; gcc and clang define `__CHAR_UNSIGNED__` |
+| riscv64 | unsigned | RISC-V ELF psABI |
+| ppc64le | unsigned | ELFv2 ABI |
+| amd64 | signed | System V x86-64 psABI |
+| 386 | signed | System V i386 psABI |
+| loong64 | signed | LoongArch ELF psABI |
+
+`-fsigned-char` and `-funsigned-char` (and gcc's opposites `-fno-unsigned-char` and `-fno-signed-char`) override the default for every source of the command; the last one wins. Every mode honours them: the JIT, `-c`, `-o` and `-emit-*`. What follows the effective signedness:
+
+- the type of `char` objects, `char` arguments and results, loads and stores (sign or zero extension), and the integer promotion of `char` (`char c = 200; c < 0`, `(char)200`, `(char)0xf0 >> 4`);
+- single-character constants (`'\xe9'` is -23 or 233; multi-character constants such as `'ab'` and `'\xff\xff'` are not sign-extended, as in gcc), in expressions and in `#if`;
+- `__CHAR_UNSIGNED__` (defined if and only if plain `char` is unsigned), and `CHAR_MIN` and `CHAR_MAX` of the bundled `<limits.h>`; `CHAR_BIT`, `SCHAR_*` and `UCHAR_MAX` do not change, and glibc's headers read `__CHAR_UNSIGNED__`;
+- the signedness of a plain `char` bit-field, which the standard leaves to the implementation: as gcc, it follows the plain `char` setting;
+- `char *` string literals have type `char[N]`; `u8` strings and `char8_t` are `unsigned char` regardless.
+
+What does not change: `char`, `signed char` and `unsigned char` stay three distinct types (`_Generic` and compatibility tell them apart); `wchar_t`, `char16_t` and `char32_t` are separate; `strcmp`, `memcmp`, `strncmp`, `strchr` and `memchr` compare bytes as `unsigned char`, as the standard says. The bundled library units (string, stdio, math, setjmp) never see the flag.
+
+Translation units compiled with different settings link together, because plain `char` is one type for declaration compatibility. As with gcc, that is safe only where the interface does not depend on the signedness: the bytes that cross a call are the same, but each side extends and compares them by its own setting. A `char` parameter or result, a `char` bit-field, a structure with `char` members compared by value, or a `char` array holding negative values read by a unit with the other setting does not mean the same to both. Plain `char *` and `unsigned char *` interfaces are unaffected.
+
+## J.3.6 Integers
+
+| Item | Behaviour |
+|---|---|
+| Extended integer types | None. `__int128` is not available (except as a layout-only type in `-std=gnu23`). `_BitInt(N)` exists for N up to 64: `BITINT_MAXWIDTH` is 64. |
+| Converting an out-of-range value to a signed type | The value is reduced modulo 2^N (two's complement truncation). No signal. The same in constant expressions and at run time. `(int)0x1234567890ABCDEFLL == -1867788817`, `(signed char)200 == -56`. |
+| Bitwise operations on signed integers | Two's complement. `>>` of a negative value is arithmetic (sign-filling). `<<` of a negative or overflowing value gives the wrapped bit pattern: `1 << 31 == INT_MIN`, `-1 << 1 == -2`. |
+
+Related undefined cases and what NyanCC does:
+
+| Case | Result |
+|---|---|
+| Shift count at or above the width, or negative | 0 for `<<` and for unsigned `>>`; the sign fill (0 or -1) for signed `>>`. Same on arm64 and amd64 and under both ABIs, but unlike gcc, which uses the hardware's masked count (`1 << 32 == 1`). |
+| Signed overflow in `+ - *` | Wraps. |
+| `INT_MIN / -1` | `INT_MIN` and `INT_MIN % -1` is 0 on arm64; on amd64 `idiv` raises SIGFPE (as with gcc). |
+| Division by zero | See [J.3.3](#j33-environment). |
+
+## J.3.7 Floating point
+
+| Item | Behaviour |
+|---|---|
+| Accuracy | `+ - * /` and conversions are correctly rounded. `<math.h>` functions are compiled from bundled code and are not correctly rounded in general (worst known cases: `compoundnl` up to about 12,000 ulp, `rootnl` 11, `pownl` 5). `<complex.h>` likewise. Annex F accuracy beyond that is not claimed. |
+| String and float conversion in `printf`, `scanf`, `strtod`, `wcstod` | glibc, correctly rounded: `strtod("0.1")`; ties to even on a 54-digit literal. |
+| `FLT_ROUNDS` | No non-standard values. It is dynamic: 1 to nearest, 2 upward, 3 downward, 0 toward zero, following `fesetround` (gcc's constant 1 is not dynamic). |
+| `FLT_EVAL_METHOD` | 0 on arm64 and amd64: `float` and `double` are evaluated in their own precision, and `float * float + float` gives gcc's result. |
+| Decimal floating types | Not supported: `_Decimal32` is rejected with `decimal floating types are unsupported`. `DEC_EVAL_METHOD` and `__STDC_IEC_60559_DFP__` are not defined. |
+| Inexact integer to floating conversion | Rounds in the current rounding direction (nearest-even by default). With `FE_UPWARD`, `(float)LLONG_MAX` is `0x1.000002p+63`. |
+| Floating to narrower floating | Current rounding direction, overflowing to infinity or the largest finite value depending on the mode. |
+| Floating constants | A decimal or hexadecimal constant is rounded to nearest-even, independent of the run-time mode (`0x1.00000000000008p0 == 1`, `0x1.00000000000018p0 == 1.0000000000000004`). A decimal constant that rounds out of range (`1.7976931348623159e308`, `3.4028236e38f`) is rejected with `floating constant is out of range` instead of becoming infinity (gcc warns). |
+| Contraction | Never fused. `a*b+c` is two roundings (`0.1*10-1 == 0`), and `#pragma STDC FP_CONTRACT ON` is accepted but does not enable fusion. The default is off. |
+| `FENV_ACCESS` default | Off. With `ON`, the compiler uses floating-environment helpers to preserve rounding and exception side effects. With `OFF`, ordinary arithmetic is native: expressions are evaluated at run time in the dynamic mode and raise their exceptions (`1.0/0.0` raises `FE_DIVBYZERO` with the pragma off). Use `ON` when a program relies on the environment across floating operations. |
+| Ordering comparisons and NaN | `<`, `<=`, `>` and `>=` are quiet by default: a quiet NaN does not raise `FE_INVALID`. In signaling mode they raise it for any NaN. Equality and inequality are quiet in both modes. The result of the comparison does not depend on the mode. The six comparison macros of `<math.h>` and their GNU built-ins stay quiet even with `FENV_ACCESS ON`. |
+| Selecting signaling comparisons | `-ftrapping-math` (signaling) and `-fno-trapping-math` (quiet) give the initial setting; the last one wins. `#pragma clang fp exceptions(strict)` or `(maytrap)` selects signaling comparisons, and `exceptions(ignore)` selects quiet ones, at file scope or before declarations and statements in a block. The innermost setting wins and leaving a block restores the outer one. `FENV_ACCESS ON` always requires signaling ordering comparisons until `OFF` or `DEFAULT`. Neither the option nor the pragma enables hardware traps. |
+| Extra exceptions, rounding modes, classifications | None beyond the standard five exceptions and four modes. |
+| `FE_*` values | arm64: `FE_INVALID` 1, `FE_DIVBYZERO` 2, `FE_OVERFLOW` 4, `FE_UNDERFLOW` 8, `FE_INEXACT` 16, `FE_UPWARD` 0x400000, `FE_DOWNWARD` 0x800000, `FE_TOWARDZERO` 0xC00000. amd64: `FE_INVALID` 1, `FE_DIVBYZERO` 4, `FE_OVERFLOW` 8, `FE_UNDERFLOW` 16, `FE_INEXACT` 32, `FE_UPWARD` 0x800, `FE_DOWNWARD` 0x400, `FE_TOWARDZERO` 0xC00. |
+| Sign of a zero result of `fmin` and `fmax` for `-0.0` and `+0.0` | F.10.9.2 leaves it open. The host libm decides, because plain `fmin` and `fmax` are not bundled. glibc on x86-64 returns the second operand; on arm64 it returns `-0.0` for `fmin` and `+0.0` for `fmax`. gcc expands the calls inline and always honours the sign. |
+
+## J.3.8 Arrays and pointers
+
+| Item | Behaviour |
+|---|---|
+| Pointer and integer conversion | Bit-preserving. Pointers are 64 bits (32 on 386). `(uintptr_t)p` is the address and converts back to the same pointer. A null pointer is all bits zero. `(long)(void *)-1 == -1`. Constant expressions allow `(uintptr_t)&g` and `(long)fn` in static initializers, but not narrower casts such as `(int)&g`. |
+| `ptrdiff_t` | `long` (64 bits; `int` on 386). |
+
+## J.3.9 Hints
+
+| Item | Behaviour |
+|---|---|
+| `register` | No effect on allocation. Taking the address of a `register` object is a constraint error. |
+| `inline` | A hint with no observable effect other than linkage semantics. |
+
+## J.3.10 Structures, unions, enumerations, bit-fields
+
+Layouts were compared field by field with gcc (byte dumps of 17 structures, the same on arm64, amd64 and under both ABIs) and are identical.
+
+| Item | Behaviour |
+|---|---|
+| Plain `int` bit-field | Signed: `int b:3 = 5` reads back -3. |
+| Bit-field types besides `bool`, `signed int`, `unsigned int` and `_BitInt` | `char`, `signed char`, `unsigned char`, `short`, `unsigned short`, `long`, `unsigned long`, `long long`, `unsigned long long`, enumerations (also with a fixed type), and `volatile`-qualified versions. Floating and pointer types are rejected (`bit-field requires an integer type`). A named zero-width bit-field is rejected. |
+| Atomic bit-fields | Rejected (`atomic bit-fields are unsupported`). |
+| Storage units | A bit-field does not straddle a storage unit of its declared type: `struct { int a:20, b:20, c:20; }` is 12 bytes. An unnamed `:0` pads to the next unit. |
+| Allocation order | From the least significant bit upward (little-endian ABI layout): `char a; int b:3` puts `b` in the low bits of byte 1. |
+| Alignment of members | Natural alignment per the target ABI: `short` 2, `int` 4, `long` 8, `long long` 8, `double` 8, `long double` 16, `_Complex double` 8, `max_align_t` 16. |
+| `_Alignas` | Honoured up to 64. `_Alignas(128)` and larger is rejected with `unsupported alignment`, a conforming rejection. |
+| `#pragma pack` | `pack(n)` for n of 1, 2, 4, 8, 16, `pack()`, `push` and `pop` are supported, match gcc on the layouts probed, and also cap `_Alignas`. The pack state is global across included files. |
+| `__attribute__((packed))` and `[[gnu::packed]]` | Supported on struct and union definitions and on members, bit-fields included, in every mode. The record is laid out as gcc does. |
+| Enumerated type with no fixed type | `int` if every constant fits in `int`; otherwise the first of `unsigned int`, `long`, `unsigned long` that holds all values (`0x80000000` gives `unsigned int`; a range of -1 to `0xffffffffL` gives `long`; `0xffffffffffffffffULL` gives `unsigned long`). gcc picks an unsigned type whenever no constant is negative, so `enum { A = 1 }` is `int` here and `unsigned int` in gcc: `(enum E)-1 < 0` is true in NyanCC and false in gcc. A fixed type (`enum E : short`) is used as written. |
+
+Layouts that cross into Go are checked at compile time: see [checking struct layouts](../go/go-assembly.mdx#checking-struct-layouts).
+
+## J.3.11 Qualifiers
+
+| Item | Behaviour |
+|---|---|
+| Access to a `volatile` object | Every evaluation of an lvalue of volatile type as an rvalue is one load of the declared width, and every store is one store. None is merged, elided or duplicated. `*p;` is a load; `*p + *p` is two; `*p += 1` is one load and one store; two stores to the same address stay two; a loop body `*p;` is not hoisted. Volatile locals live in memory. Volatile structure copies were not examined. |
+
+## J.3.12 Preprocessing directives
+
+| Item | Behaviour |
+|---|---|
+| Header names in `#pragma` | Not formed as header-name tokens. A pragma containing one is ignored without error. |
+| Header name mapping | The name as written is used as a path relative to the search root. Names are cleaned (`./x.h`, `a/../x.h`). `#include "../x.h"` is accepted when the resolved path stays inside the include root that holds the including file (the main source's directory or a search directory), and rejected with `leaves the include root` otherwise. Absolute paths and backslashes are rejected. |
+| Value of a character constant in `#if` | The same as in the execution character set: `'a' == 97`, `'ab' == 24930`. |
+| Negative single-character constants in `#if` | Follow plain `char` signedness: `'\377' < 0` is false where plain `char` is unsigned (arm64, riscv64, ppc64le, or `-funsigned-char`) and true where it is signed (amd64, 386, loong64, or `-fsigned-char`). `L'\xffffffff' < 0` is false on arm64 and true elsewhere (`wchar_t` does not follow the char flags). |
+| `<...>` search order | `-iquote` and the including directory are skipped; then `-I` directories in order, `-isystem` directories, the bundled standard headers, then `-idirafter`. A `-I` directory containing `stdio.h` shadows the bundled one. |
+| `"..."` search order | The including file's directory, `-iquote` directories, `-I`, `-isystem`, the bundled headers, `-idirafter`. |
+| Macro-expanded `#include` | `#define HDR <a.h>` and `#define Q "sub/b.h"` both work. |
+| Nesting limit | 100 levels (`-fmax-include-depth=N`). A chain of 100 nested includes works; 101 fails with `maximum #include depth exceeded`. |
+| `#` before a UCN | No backslash is added. The stringified spelling of `é` outside a literal is the character itself, and inside a literal the literal is kept (`S("é")` is `"é"`). Matches gcc. |
+| Pragmas | `#pragma once` (also via `_Pragma`) and `#pragma pack` are implemented. `once` is keyed by the path in the include file system, not file identity. `#pragma clang fp exceptions(...)` selects the comparison policy described in [J.3.7](#j37-floating-point). Other non-`STDC` pragmas (`message`, `omp`, `GCC diagnostic`, anything else) are ignored without a diagnostic. `#pragma STDC FP_CONTRACT`, `FENV_ACCESS`, `FENV_ROUND` and `CX_LIMITED_RANGE` are recognised (they must appear at file scope or before declarations in a block). An unknown `#pragma STDC` is an error (`invalid STDC pragma`). `#pragma STDC FENV_DEC_ROUND` with a valid value is accepted and ignored (there are no decimal types); a malformed value is an error. |
+| `__DATE__` and `__TIME__` | The local date and time of translation. There is no "not available" case. |
+| `__FILE__` | The path as given on the command line (`sub/a.c`), as in gcc. A header found next to the source shows its path relative to the current directory (`sub/h.h`), standard input is `<stdin>`, bundled headers are `standard/<path>`, and a name set with `#line` is shown as written. Diagnostics name files the same way. |
+
+### Standard predefined macros
+
+| Macro | Value |
+|---|---|
+| `__STDC__` | 1 |
+| `__STDC_HOSTED__` | 1 (0 with `-ffreestanding`) |
+| `__STDC_VERSION__` | `202311L` (`201710L` under `-std=c17` and `gnu17`, `201112L` under `-std=c11` and `gnu11`) |
+| `__STDC_UTF_16__`, `__STDC_UTF_32__` | 1 |
+| `__STDC_IEC_559__` | 1 |
+| `__STDC_IEC_60559_BFP__` | `202311L` |
+
+Not defined: `__STDC_ISO_10646__`, `__STDC_IEC_60559_DFP__`, `__STDC_IEC_60559_COMPLEX__`, `__STDC_IEC_60559_TYPES__`, `__STDC_LIB_EXT1__`, `__STDC_NO_*`, `__STDC_MB_MIGHT_NEQ_WC__`, `__STDC_ANALYZABLE__`. Also not defined by default: `__GNUC__` and the other compiler-identity macros (`-fgnuc-version=MAJOR[.MINOR[.PATCH]]` defines `__GNUC__`, `__GNUC_MINOR__`, `__GNUC_PATCHLEVEL__` and `__VERSION__`), and the non-reserved `linux`, `unix` and `i386`. The target is described by reserved-name macros; see [Platform macros](#platform-macros).
+
+## J.3.13 Library functions
+
+The library is glibc, linked or loaded dynamically. NyanCC supplies the headers and, for `<math.h>`, `<complex.h>`, `<stdbit.h>`, `<stdckdint.h>`, the C23 `printf` and `scanf` extensions where the host glibc lacks them, atomics and a few other functions, bundled code. Items below that are glibc's say so.
+
+| Item | Behaviour |
+|---|---|
+| Freestanding library facilities beyond Clause 4 | Not probed. |
+| `assert` message | ``NyanCC: <file>:<line>: <function>: Assertion `<expression>' failed.`` (`<file>` is `__FILE__`) then `abort`. |
+| `fegetexceptflag` representation | arm64: `fexcept_t` is a 32-bit `unsigned int` holding the `FE_*` bits (`FE_OVERFLOW|FE_INEXACT` reads `0x14`). amd64: a 16-bit `unsigned short`. |
+| `feraiseexcept(FE_OVERFLOW)` and `(FE_UNDERFLOW)` | Also raise inexact on arm64, not on amd64 (glibc). |
+| `setlocale` strings | `"C"`, `"POSIX"` (reports `"C"`), `""` (the environment) and any glibc locale installed (`C.UTF-8`, `en_US.UTF-8`, ...). An uninstalled name returns null. |
+| `float_t` and `double_t` | `float` and `double` (`FLT_EVAL_METHOD` 0). |
+| Decimal functions | Not applicable (no decimal types). |
+| Domain errors | Only those required. `sqrt(-1)`, `log(-1)`, `acos(2)` and the like return NaN and set `errno = EDOM`. Poles (`log(0)`, `pow(0,-1)`, `lgamma(0)`) return infinity with `ERANGE`. `math_errhandling` is `MATH_ERRNO \| MATH_ERREXCEPT` (3). |
+| Underflow range errors | The result is the rounded value or zero, `FE_UNDERFLOW` and `FE_INEXACT` are raised, and `errno = ERANGE` for a result that underflows to zero. `exp(710)` sets `ERANGE`. |
+| `fmod(x, 0)`, `remainder(x, 0)` | Return NaN and raise `FE_INVALID`; they are not zero. |
+| `remquo` | The bundled implementation reduces the quotient modulo 2^3: `remquo(100, 3)` stores 1 and `remquo(1e10, 3)` stores 5. glibc's own uses 2^31 (33 and 1185849685). Both satisfy 7.12.10.3 (at least 3 bits); a program compiled by NyanCC gets NyanCC's value. `remquo(x, 0, &q)` returns NaN with `FE_INVALID`. |
+| Signal handler entry | glibc's `signal` has BSD semantics: the handler stays installed and the signal is blocked during the handler. |
+| `__STDC_ENDIAN_NATIVE__` | Equal to `__STDC_ENDIAN_LITTLE__` on every target. |
+| `NULL` | Expands to `((void *)0)`. |
+| Text and binary streams, buffering, `fopen` modes, `rename` and `remove` on open files, `tmpfile`, `ftell` and `fgetpos` errno, temporary file removal | glibc on Linux. The last line of a text stream need not end in a newline, trailing spaces are read back, there is no null padding on binary streams, append mode starts writing at the end, and the same file may be opened several times. `freopen` mode changes are glibc's. |
+| Infinity and NaN in `printf` | `inf`, `-inf`, `nan`, `-nan` (`%F` gives `INF` and `-NAN`). `nan(0x123)` is accepted by `strtod` and the payload is kept (`7ff8000000000123`). |
+| `%p` | `0x10` for 16, `(nil)` for a null pointer. `%[` ranges and `%p` input are glibc's. |
+| `strtod` | `strtod("nan(n-char)")` parses the n-char sequence as a payload, glibc's way. `errno = ERANGE` on underflow to zero (`1e-400`); in the subnormal range glibc also reports `ERANGE` when inexact. |
+| `malloc(0)`, `calloc(0, 1)`, `realloc(p, 0)`, `aligned_alloc(16, 0)` | All return non-null unique pointers. |
+| `abort`, `_Exit` and `exit` | `abort` and `_Exit` do not flush buffered output or close streams (`printf("buf"); _Exit(9)` prints nothing; exit status 9). `exit` flushes and runs `atexit` handlers. |
+| Termination status | `exit(n)` and `_Exit(n)` give `n & 0xff`. `EXIT_SUCCESS` 0, `EXIT_FAILURE` 1. `main` returning `n` is `exit(n)`. |
+| `system(cmd)` | The `waitpid` status (`system("exit 3") == 768`). |
+| Conversion state of `mbrlen`, `mbrtowc`, ... | glibc; the internal state is per thread and these functions are thread-safe. |
+| `clock_t` and `time_t` | `long` (64 bits). `CLOCKS_PER_SEC` is 1,000,000. `clock` is process CPU time since the process started (glibc). |
+| Time zone | The host's (`TZ`, `/etc/localtime`). |
+| Time bases | `TIME_UTC` 1 (`CLOCK_REALTIME`), `TIME_MONOTONIC` 2 (`CLOCK_MONOTONIC`: does not count time the system is suspended), `TIME_ACTIVE` 3 (process CPU time), `TIME_THREAD_ACTIVE` 4 (calling thread CPU time): the values glibc 2.41 uses. `timespec_get` and `timespec_getres` accept all four. A host library that supports only `TIME_UTC` (glibc before 2.41) is replaced by the bundled `time` library for programs that call them. Any other base returns 0. The `TIME_UTC` epoch is 1970-01-01 00:00:00 UTC. |
+| `%Z` for `gmtime` | `GMT`. |
+| Directed-rounding results of bundled `<math.h>` functions | Results for exactly representable cases are exact in directed modes. Inexact directed-mode results are not guaranteed to round the right way. |
+
+### setjmp, longjmp and contexts
+
+`setjmp`, `_setjmp`, `sigsetjmp`, `longjmp`, `_longjmp` and `siglongjmp` (7.13) are NyanCC's own, not glibc's, in every output mode. `setjmp`, `_setjmp` and `sigsetjmp` are compiler built-ins on NyanJIT's checkpoint operation and are macros in `<setjmp.h>`. `longjmp`, `_longjmp` and `siglongjmp` are ordinary functions defined in the bundled library. `jmp_buf` and `sigjmp_buf` keep glibc's size and alignment but the contents are NyanCC's; a buffer made by native `setjmp` is not readable by NyanCC's `longjmp`, and the reverse. The buffer layout, the signal-mask handling, the fail-stop checks, the interposition of libc's `longjmp` family in hosted `-o` executables and objects, and the context functions are described in [setjmp and contexts](../language/setjmp-and-contexts.mdx).
+
+| Buffer size (bytes) | amd64 | arm64 | 386 |
+|---|---|---|---|
+| `jmp_buf` | 200 | 312 | 156 |
+| `ucontext_t` | 968 | 4560 | 364 |
+
+Where `setjmp` may appear, and the rule for the value of locals after a second return, are in the same page. The reserved built-ins `__nyancc_setjmp`, `__nyancc_sigsetjmp`, `__nyancc_resume` and `__nyancc_syscall` (a raw system call of at most five arguments) are NyanCC's and may change.
+
+## J.3.14 Architecture
+
+| Item | Behaviour |
+|---|---|
+| Values of `<limits.h>`, `<float.h>`, `<stdint.h>` macros | Identical to gcc's. `INT_WIDTH` 32, `LONG_WIDTH` 64, `MB_LEN_MAX` 16, `RAND_MAX` 2147483647, `BUFSIZ` 8192, `FILENAME_MAX` 4096, `FOPEN_MAX` 16, `L_tmpnam` 20, `TMP_MAX` 238328, `EOF` -1, `SIG_ATOMIC_MIN` and `SIG_ATOMIC_MAX` -2^31 and 2^31-1. |
+| `long double` | Linux arm64: IEEE binary128 (`LDBL_MANT_DIG` 113, `LDBL_DIG` 33, `DECIMAL_DIG` 36). Linux amd64 and macOS amd64: x87 extended (64, 18, 21) stored in 16 bytes. 386: x87 extended in 12 bytes. macOS arm64 and Windows: binary64, the same as `double`. |
+| Access to another thread's automatic or thread-local object through a pointer | An ordinary memory access, with no check. |
+| Byte order and encoding | Little-endian on every target. Two's complement. IEEE 754 binary32 and binary64 for `float` and `double`. `_Bool` is one byte holding 0 or 1. `NULL` and all-bits-zero agree. |
+| Extended alignments | Supported up to 64 bytes for objects, struct members and locals; larger values are a diagnosed error. `aligned_alloc` accepts larger alignments from glibc. |
+| Valid alignment values besides the fundamental ones | Any power of two from 1 to 64. |
+
+`sizeof` on arm64 and amd64:
+
+| Type | Size | Type | Size |
+|---|---|---|---|
+| `char` | 1 | `float` | 4 |
+| `short` | 2 | `double` | 8 |
+| `int` | 4 | `long double` | 16 |
+| `long`, `long long` | 8 | `_Bool` | 1 |
+| `void *` | 8 | `wchar_t`, `char32_t` | 4 |
+| `size_t`, `ptrdiff_t`, `intmax_t` | 8 | `char16_t` | 2 |
+| `sig_atomic_t` | 4 | `FILE` | 216 |
+
+`struct { char c; double d; char e; }` is 24; `struct { char; long double; }` is 32; `struct { char; _Complex double; }` is 24. All as gcc.
+
+## Targets
+
+NyanCC generates code for **Linux arm64** and **Linux amd64** (the JIT, objects, executables, Go assembly and `.syso`), for **Linux 386** (objects, executables, Go outputs, and the JIT inside a 32-bit Go process), and for **macOS** and **Windows** on arm64 and amd64 (objects and linked executables; the JIT on macOS only). The front end also knows riscv64, loong64 and ppc64le layouts, but no machine code is emitted for them.
+
+### macOS and Windows
+
+| Item | macOS (Mach-O) | Windows (COFF, PE) |
+|---|---|---|
+| Triples | `arm64-apple-darwin`, `x86_64-apple-darwin` | `aarch64-pc-windows-msvc`, `x86_64-pc-windows-msvc` |
+| Data model | LP64 | LLP64: `long` is 32 bits |
+| Plain `char` | signed | signed |
+| `wchar_t` | `int`, 32 bits | `unsigned short`, 16 bits (UTF-16) |
+| `long double` | binary64 on arm64, x87 in 16 bytes on amd64 | binary64 |
+| Platform macros | `__APPLE__`, `__MACH__` (and `__arm64__` on arm64) | `_WIN32`, `_WIN64`, `_M_X64` or `_M_ARM64` |
+| Unwind information | DWARF unwind tables | SEH records in `.pdata` and `.xdata` (`-fno-unwind-tables` omits them) |
+
+Neither platform has Go outputs, goroutines, `-emit-raw` or freestanding startup with `_start`. Windows has no in-process run. See [Platforms and limitations](./platforms.mdx).
+
+### 386 (ILP32) code generation
+
+`-target 386` (aliases `i386`, `i686`) writes an ELF32 relocatable object (`EM_386`, REL sections) with `-c`, and links a static executable with `-ffreestanding -nostdlib -o prog`. Hosted objects and executables link against glibc's i386 libc: pass `-no-pie`, a `gcc -m32` driver as `-cc`, and `-isystem` for glibc's i386 headers when a program needs POSIX headers that NyanCC does not bundle. Everything that is not supported is rejected with an error that begins `not yet supported on 386:`.
+
+| Area | Behaviour |
+|---|---|
+| Types | `int` and `long` are 32 bits; `long long` is 64-bit (register pairs); pointers, `size_t` and `ptrdiff_t` are 32 bits. `wchar_t` is `long`, as in gcc and glibc on i386. `int_fast16_t` and `int_fast32_t` are `int`. `max_align_t` is the 16-byte aligned 16-byte record of every target (gcc: 48 bytes). `_Alignof(long long)` is 4. |
+| Supported | Integer and `float` and `double` arithmetic, records and unions (copy, pass by value, return, bit-fields), string literals and initializers with relocations, `switch`, function pointers, recursion, variadic functions (`va_list` is `char *`), checked integer arithmetic, `long double` (x87), `_Thread_local`, VLAs and `alloca`, `setjmp`, the context functions, the unwind chain (`try`, clean-ups, `defer`, `-funwind-longjmp`), the C23 `printf`, `scanf`, `strto*`, `time`, `stdlib`, `stdbit`, `atomic`, `signal` and `uchar` library units (hosted). Freestanding has the string functions, `setjmp`, unwinding, the context functions and the signal state. |
+| Also supported | Complex types, `FENV_ACCESS` and the rounding pragmas, and the Go outputs `-emit-go-asm`, `-emit-go-decl`, `-emit-go-layout` and `-emit-syso` (with `-sysroot` of an i386 glibc), including records by value, `long double` and variadic entries. |
+| Not supported | The in-process run from a 64-bit `nyancc`. Some `[[nyancc::go_abi]]` signatures (records in externally visible or variadic signatures, complex and `long double` values). A few Go-output cases are refused with `not yet supported on 386`. |
+| Calling convention | System V i386 psABI as gcc `-m32` follows it on Linux. Every argument is stack words (a 64-bit value or `double` takes two; a record its size rounded up to four, four-byte aligned). `char` and `short` arguments are extended to a word by the caller. Results are in EAX, EDX:EAX (`long long`) and `st(0)` (`float`, `double`). A record result is written through a hidden first argument, which the callee pops. The stack is 16-byte aligned at calls. NyanCC objects and gcc objects link in both directions. |
+| Floating point | SSE2 arithmetic, so `FLT_EVAL_METHOD` is 0, not gcc's x87 default of 2: results are bit-identical to gcc `-msse2 -mfpmath=sse`. |
+| `long double` | The x87 extended format in 12 bytes at alignment 4 (`sizeof` 12, `LDBL_MANT_DIG` 64, `LDBL_DIG` 18, `LDBL_DECIMAL_DIG` 21). Arithmetic and conversions are hand-written x87 helper calls, so `long double` code is slow. Rounding is the x87 control word's. Pseudo-denormals and unnormals are not normalised. |
+| Thread-local storage | Static TLS, local-exec model, accessed through a private accessor function (a call per access). Hosted executables use glibc's thread pointer. A freestanding executable installs its initial thread's block at startup and has one thread. No dynamic TLS models, so no shared-object output. |
+| Objects | Not position independent: link with `-static` or `-no-pie` (the driver passes `-m32 -no-pie`). Shared objects and PIE are not generated. |
+| Jumps | `jmp_buf` is 156 bytes, `ucontext_t` 364 bytes; magic and keys are 32-bit, so a forged buffer has 2^32 guesses instead of 2^64. A function's stack areas total at most 16 KiB. A VLA or `alloca` block of up to 256 bytes (VLA) or in a 512-byte arena (`alloca`) lives in the frame; others come from `posix_memalign` (hosted) or a private `mmap2` helper (freestanding). |
+| Performance | Signed comparisons narrower than 64 bits are done at 64 bits, so integer code is correct but slower than gcc's. |
+
+**The JIT in a 32-bit Go process.** `CompileProgram`, `CompileFunction`, `RunMain` and the typed Go entries work in a `GOARCH=386` process (Go 1.27, Linux, dynamically linked, with NyanJIT supplying the Go runtime's cgo hooks itself; no cgo). Words are 32 bits: `Program.Call` takes and returns `uintptr`, so a `double` or `long long` argument is two words and cannot be passed as one; use the typed entries. A typed Go entry returns exactly one 8-byte value, and a function that takes or returns a record or `long double` or is variadic has no Go entry (it is callable from C). `raise`, `try` and `catch` work in `go_abi` functions. Code for a 64-bit target is not produced by a 386 process. Any host can write 386 Go output: `-emit-go-asm` and `-emit-syso -target 386 -sysroot DIR` (an i386 glibc and libgcc sysroot) write packages for a `GOARCH=386` program.
+
+`-m32` is rejected; `-target 386` is the spelling.
+
+## Predefined macros
+
+### Platform macros
+
+They describe the compile target. They follow the target (`-target`; the host only when no target is given), never the host, and are the same hosted or freestanding. They are in effect before the first line of source and before any `-D` and `-U`. The numbers come from the compiler's type model and are checked against `sizeof`, `<stddef.h>`, `<stdint.h>` and `<limits.h>` on five targets.
+
+| Macro | Value | Targets |
+|---|---|---|
+| `__linux__`, `__linux`, `__gnu_linux__`, `__unix__`, `__unix`, `__ELF__` | 1 | Linux targets |
+| `__APPLE__`, `__MACH__` (and `__arm64__` on arm64) | 1 | macOS targets |
+| `_WIN32`, `_WIN64` (and `_M_X64` 100 on amd64, `_M_ARM64` 1 on arm64) | 1 | Windows targets |
+| `__aarch64__` | 1 | arm64 (all operating systems) |
+| `__x86_64__`, `__x86_64`, `__amd64__`, `__amd64` | 1 | amd64 |
+| `__i386__`, `__i386` | 1 | 386 |
+| `__riscv`, `__riscv_xlen` (64) | 1 | riscv64 |
+| `__loongarch__`, `__loongarch_grlen` (64), `__loongarch_lp64` | 1 | loong64 |
+| `__powerpc64__`, `__PPC64__`, `__ppc64__`, `__powerpc__`, `__PPC__`, `__ppc__`, `__powerpc`, `__PPC`, `_ARCH_PPC`, `_ARCH_PPC64`, `__LITTLE_ENDIAN__` (1), `_CALL_ELF` (2) | | ppc64le |
+| `__LP64__`, `_LP64` | 1 | 64-bit Linux and macOS targets (Windows is LLP64 and has neither this nor `__ILP32__`) |
+| `__ILP32__`, `_ILP32` | 1 | 386 |
+| `__ORDER_LITTLE_ENDIAN__` 1234, `__ORDER_BIG_ENDIAN__` 4321, `__ORDER_PDP_ENDIAN__` 3412, `__BYTE_ORDER__` (`__ORDER_LITTLE_ENDIAN__`) | | all |
+| `__CHAR_UNSIGNED__` | 1 | where plain `char` is unsigned: arm64, riscv64, ppc64le by default; any target with `-funsigned-char`; none with `-fsigned-char` |
+| `__CHAR_BIT__` | 8 | all |
+| `__SIZEOF_SHORT__` 2, `_INT__` 4, `_LONG__` 8, `_LONG_LONG__` 8, `_POINTER__` 8, `_FLOAT__` 4, `_DOUBLE__` 8, `_SIZE_T__` 8, `_WCHAR_T__` 4, `_PTRDIFF_T__` 8 | | all (386: `_LONG__`, `_POINTER__`, `_SIZE_T__`, `_PTRDIFF_T__` are 4; Windows: `_LONG__` is 4 and `_WCHAR_T__` is 2) |
+| `__SIZEOF_LONG_DOUBLE__` | 16 (386: 12; 8 on Windows and on macOS arm64) | arm64, amd64, 386 |
+| `__SIZE_TYPE__` (`unsigned long`; `unsigned int` on 386, `unsigned long long` on Windows), `__PTRDIFF_TYPE__` (`long`; `int` on 386, `long long` on Windows), `__WCHAR_TYPE__` (`unsigned int` on Linux arm64, `unsigned short` on Windows, `long` on 386, else `int`), `__INTPTR_TYPE__`, `__UINTPTR_TYPE__`, `__INTMAX_TYPE__`, `__UINTMAX_TYPE__`, `__INT8_TYPE__` to `__INT64_TYPE__`, `__UINT8_TYPE__` to `__UINT64_TYPE__` | type names | all |
+| `__SCHAR_MAX__`, `__SHRT_MAX__`, `__INT_MAX__`, `__LONG_MAX__`, `__LONG_LONG_MAX__`, `__WCHAR_MAX__`, `__SIZE_MAX__`, `__PTRDIFF_MAX__` | gcc-style literals (`9223372036854775807L`, `4294967295U`) | all |
+
+The type-name macros are spelled as the compiler names the types, so `_Generic(x, __SIZE_TYPE__: ...)` matches `size_t`. Plain `linux`, `unix` and `i386` are not defined (they are not reserved names). `__GNUC__`, `__STDC_ISO_10646__` and gcc's `__*_C` helper macros are not defined. The `__NYANCC_CHAR_UNSIGNED__`, `__NYANCC_WCHAR_UNSIGNED__`, `__NYANCC_LONG_DOUBLE_X87__` and `__NYANCC_LONG_DOUBLE_BINARY128__` macros are used by NyanCC's headers.
+
+Defining a platform macro that the target lacks (`-D__aarch64__` on amd64) is not diagnosed. `-undef` omits all of the table, leaving the standard predefined macros and the `__NYANCC_*` ones.
+
+### `-D` and `-U`
+
+`-DNAME` defines NAME as `1`; `-DNAME=VALUE` as VALUE (VALUE may be empty or contain spaces); `-D'F(x,y)=x+y'` defines a function-like macro (`...` and `__VA_ARGS__` work); `-UNAME` removes a definition. `-D NAME` and `-U NAME` as separate arguments work too. Options are processed in command-line order for every source file of the command, after the platform macros and before the first source line (as if `#define` and `#undef` lines came first).
+
+| Case | Behaviour |
+|---|---|
+| Names that 6.10.10.1 and 6.10.10.2 forbid `#define` and `#undef` to touch (`__STDC__`, `__STDC_VERSION__`, `__STDC_HOSTED__`, `__STDC_UTF_16__`, `__STDC_UTF_32__`, `__FILE__`, `__LINE__`, `__DATE__`, `__TIME__`, `__has_include`, `__has_embed`, `__has_c_attribute`, `__has_attribute`, `defined`, and every other reserved conditional `__STDC_*` name) | Rejected: `-D__STDC_VERSION__=1: cannot define predefined macro __STDC_VERSION__`, exit status 1. Unlike gcc, which only warns. |
+| Every other name | May be defined and undefined, including the platform macros (`-U__linux__`, `-D__SIZEOF_INT__=9`; no diagnostic) and keywords (`-Dint=long`). |
+| A later `-D` of the same name | Replaces the earlier definition (as in gcc); it is not an incompatible redefinition. A `#define` in the source that differs from the option's definition is the usual error. |
+| `-UNAME` of an undefined name | Not an error. |
+| `-DNAME(` without `)`, an invalid name (`-D1X`, `-DA-B`, `-UA=1`), a line break in the text, `__VA_ARGS__` outside a variadic macro | Errors naming the option, status 1. A missing name (`-D` last) is a usage error, status 2. |
+| Reach | Only the user's source files, not the bundled library sources. |
+| Diagnostics | A diagnostic inside a `-D` replacement list is reported against `<command line>`. |
+
+## J.4 Locale-specific behaviour
+
+A program starts in the `"C"` locale (decimal point `.`, no grouping, `MB_CUR_MAX` 1, `frac_digits` `CHAR_MAX`). After `setlocale`, every J.4 item is glibc's: classification (`isalpha(0xe9)` is false in `"C"`, `iswalpha(0xe9)` true in `C.UTF-8`), multibyte encodings (UTF-8 locales: `MB_CUR_MAX` 6, shift-free), `strerror` text (localised in `ja_JP.UTF-8`), `strftime` formats, `towupper`, `mbrtoc16`, `mbrtoc32`, `c32rtomb`, `strcoll`. Probes of seven `setlocale` calls were identical between NyanCC (both ABIs) and gcc-built programs, so NyanCC adds nothing locale-specific of its own. The compiler itself is locale independent.
+
+## J.5 Common extensions
+
+| J.5 | Item | NyanCC |
+|---|---|---|
+| .2 | `envp` third argument to `main` | Not accepted. |
+| .3 | `$` and national characters in identifiers | UTF-8 and UCNs accepted; `$` rejected. |
+| .4 | All identifier characters significant | Yes. |
+| .5 | Block-scope `extern` function or object has file scope | Standard behaviour only. |
+| .6 | Modifiable string literals | Not in compiled outputs; yes under the JIT. Writing a string literal is undefined behaviour (6.4.5p7). `-emit-object`, `-o` executables (hosted and `-ffreestanding`) and `-emit-syso` place literals in `.rodata`, so `char *s = "abc"; s[0] = 1;` faults with SIGSEGV; in `-emit-go-asm` they are `RODATA` and fault with a Go fatal signal. Under the JIT the storage is Go heap memory that cannot be write-protected, so the write succeeds (a program must not rely on it). Identical literals of one translation unit share one object (`"abc" == "abc"` is 1; the standard leaves it unspecified); different units do not share. See [Read-only data](#read-only-data). |
+| .7 | Additional arithmetic types | None (`__int128`, `_Float32`, `_Float128`, `_Decimal32` rejected). `__int128_t` and `__uint128_t` exist in the GNU modes as layout-only types with no operations. |
+| .8 | Function pointer to and from `void *` | A cast is accepted and works. The implicit conversion (assignment, initialization, argument passing: `void (*fp)(void) = p;`) is a constraint error in strict C23 and, in the GNU modes, accepted with the warning `function-pointer-to-void` (as gcc under `-Wpedantic`). A null pointer constant does not warn, and `return` of the other kind is still an error. |
+| .9 | Extended bit-field types | Yes ([J.3.10](#j310-structures-unions-enumerations-bit-fields)). |
+| .10 | `fortran` | No. |
+| .11 | `asm` and `__asm__` | Only a minimal form in the GNU modes: see [GNU extensions and built-ins](#gnu-extensions-and-built-ins). Strict modes: no. |
+| .12 | Type inference with more than one declarator | Yes (`auto a = 1, b = a + 1;`). Pointer and function declarators (`auto *p = &v;`) are rejected. |
+| .13 | Multiple external definitions | Tentative definitions as in the standard; two initializers are an error (`duplicate definition`). |
+| .14 | Non-underscore predefined macros | None: only reserved names describe the target. |
+| .15 | Exceptions reported at exit | No. |
+| .16 | Extra signal handler arguments | No. |
+| .17 | Extra `fopen` modes | glibc's (`x`, `e`, `m`, `c`). |
+| .18 | `ungetc` position | glibc. |
+| .19 | SIGFPE from math functions | No. |
+| 7.13.1.1 | `setjmp` contexts | Three more forms than the standard: `int r = setjmp(jb);`, `r = setjmp(jb);` as a whole expression statement, and `(void)setjmp(jb);`. See [setjmp and contexts](../language/setjmp-and-contexts.mdx#where-setjmp-may-appear). Every other nesting is rejected with `setjmp invocation in an invalid context`. |
+
+C23 features that older compilers treat as extensions are standard here: `#warning`, `#elifdef`, `__VA_OPT__`, flexible array members, `{}` initializers, binary literals and digit separators, `[[gnu::unused]]`-style scoped attributes, `typeof_unqual`, `nullptr`, `constexpr`, `_BitInt`.
+
+### Language standards
+
+`-std=` selects one of six dialects: `c23` (`c2x`, `iso9899:2024`), `gnu23` (`gnu2x`), `c17` (`c18`, `iso9899:2017`, `iso9899:2018`), `gnu17` (`gnu18`), `c11` (`iso9899:2011`) and `gnu11`. C89, C90, C99, `c2y` and `-ansi` are refused. The `gnu` dialects add the GNU extensions below. The strict ones reject them and define `__STRICT_ANSI__`.
+
+| `-std=` | `__STDC_VERSION__` | `bool`, `true`, `false`, `nullptr`, `constexpr`, `static_assert`, `thread_local`, `alignas`, `alignof` | `typeof` | GNU extensions |
+|---|---|---|---|---|
+| `c23` | `202311L` | keywords | keyword | no |
+| `gnu23` | `202311L` | keywords | keyword | yes |
+| `c17` | `201710L` | ordinary identifiers | ordinary identifier | no |
+| `gnu17` | `201710L` | ordinary identifiers | keyword | yes |
+| `c11` | `201112L` | ordinary identifiers | ordinary identifier | no |
+| `gnu11` | `201112L` | ordinary identifiers | keyword | yes |
+
+In the C11 and C17 modes the bundled headers behave as C11's: `<stdbool.h>` defines `bool`, `true` and `false` as macros, `<stdalign.h>` defines `alignas` and `alignof`, and `<assert.h>` defines `static_assert`. `true` is 0 in `#if` unless `<stdbool.h>` defined it. `nullptr_t`, `unreachable()` and the `__STDC_VERSION_<NAME>_H__` macros exist only when `__STDC_VERSION__` is at least `202311L`. The spellings `_Bool`, `_Alignas`, `_Static_assert` and `__typeof__` work in every mode.
+
+NyanCC has one language front end. These C23 constructs are **not** switched off in the C11 and C17 modes: `auto` type inference, empty `()` meaning `(void)`, `[[...]]` attributes, digit separators, `0b` literals, `#embed` and `_BitInt`. The bundled headers also declare the C23 library whatever the standard (`strdup`, `memccpy`, `<stdbit.h>`, `<stdckdint.h>`): `-std=c11` does not remove names. A program that needs gcc's exact C11 rejection of those constructs should not rely on `-std=c11` for it.
+
+### GNU extensions and built-ins
+
+The GNU dialects (`gnu23`, `gnu17`, `gnu11`) enable named variadic macro parameters, the alternate keywords, zero-length arrays, flexible-array structures as last members, stray `;` at file scope, the function-pointer to `void *` conversion, statement expressions, layout-only 128-bit types, `alloca`, and the `__builtin_*`, `__atomic_*` and `__sync_*` families. They also enable what the Linux kernel and PostgreSQL sources use: `a ?: b`, case ranges, `[first ... last]` array designators, `void *` arithmetic, `__auto_type`, local labels, computed goto, `packed`, `aligned`, `mode`, `section`, `weak`, `alias` and `used` attributes, and named arguments. Strict modes reject them. The mode does not define `__GNUC__` unless you pass `-fgnuc-version`; it decides the feature-test default ([below](#feature-test-macros)) and defines no `__STRICT_ANSI__`. SIMD vector types (`vector_size`), the Arm NEON intrinsics on arm64, and the SSE through AVX2 intrinsics on amd64 (enabled with `-msse4.2`, `-mavx2` and the like) are also GNU-mode features. Details, the table of built-ins and what is not provided are on the [Extensions](../language/extensions.mdx) page.
+
+Inline assembly is accepted only in a minimal form in the GNU modes. `asm volatile ("" ::: "memory")` is a compiler barrier, and an empty template with tied operands copies the input to the output. A non-empty template is accepted only when it is exactly one single-instruction hint of the target (`isb`, `yield` and `nop` on arm64; `pause`, `rep; nop` and `nop` on amd64 and 386), with no operands and at most a `"memory"` clobber. Any other template, `asm goto` and asm outside a function are errors (`inline assembly is not supported`).
+
+## Feature test macros
+
+The bundled headers declare the names of N3220. The POSIX and GNU library names that real programs use are declared too, by the rule of glibc's `<features.h>`, so that a program means the same with the bundled and with glibc's headers. `_XOPEN_SOURCE` 500, 600 and 700 mean `_POSIX_C_SOURCE` 199506L, 200112L and 200809L; SQLite defines `_XOPEN_SOURCE 600`, so it gets the clocks and `setenv` but not `strnlen`.
+
+| Level | On when | Names it adds (examples) |
+|---|---|---|
+| ISO | Always | N3220 only. |
+| POSIX.1b | `_POSIX_C_SOURCE >= 199309L`, `_XOPEN_SOURCE >= 500`, or any level below | `<time.h>`: `clockid_t`, `timer_t`, `struct itimerspec`, `CLOCK_*`, `TIMER_ABSTIME`, `clock_gettime`, `clock_getres`, `clock_settime`, `nanosleep`, `timer_*` (not `timer_create`: it needs `struct sigevent`), `asctime_r`, `ctime_r`, `strptime`, `tzset`, `tzname`, `timezone`, `daylight`. `<string.h>`: `strtok_r`. `<stdio.h>`: `off_t`, `ssize_t`, `fileno`, `fdopen`, `popen`, `pclose`, `fseeko`, `ftello`, the `flockfile` family, `*_unlocked`, `ctermid`. `<stdlib.h>`: `putenv`, `realpath`, `mkstemp`, `rand_r`, `random`, `srandom`, `initstate`, `setstate`, `*rand48`, `seed48`. |
+| POSIX.1-2001 | `_POSIX_C_SOURCE >= 200112L`, `_XOPEN_SOURCE >= 600`, or any level below | `clock_nanosleep`, `setenv`, `unsetenv`, `posix_memalign`. |
+| POSIX.1-2008 | `_POSIX_C_SOURCE >= 200809L`, `_XOPEN_SOURCE >= 700`, or MISC | `<string.h>`: `strnlen`, `strsignal`, `stpcpy`, `stpncpy`, `strcoll_l`, `strxfrm_l`, `strerror_l`. `<stdio.h>`: `fmemopen`, `open_memstream`, `getline`, `getdelim`, `dprintf`. `<stdlib.h>`: `mkdtemp`. `<locale.h>`: `LC_*_MASK`, `LC_GLOBAL_LOCALE`, `newlocale`, `duplocale`, `freelocale`, `uselocale`, `locale_t`. The `*_l` functions of `<ctype.h>`, `<wctype.h>` and `<wchar.h>`. |
+| MISC | `_DEFAULT_SOURCE`, `_GNU_SOURCE`, or a GNU mode with no `_POSIX_C_SOURCE` and no `_XOPEN_SOURCE` (MISC implies POSIX.1-2008) | `strlcpy`, `strlcat`, `explicit_bzero`, `isascii`, `toascii`, `tempnam`, `mktemp`, `alloca` from `<stdlib.h>`. |
+| GNU | `_GNU_SOURCE` | `strchrnul`, `memrchr`, `strerror_r` (the GNU `char *` form), `secure_getenv`, `canonicalize_file_name`, `strtod_l` and the other `strto*_l`. |
+
+The GNU modes therefore behave as glibc's default (POSIX 2008 plus the BSD and SVID names, no GNU names): a program that needs `strchrnul` or `strerror_r` defines `_GNU_SOURCE`, exactly as with gcc. The strict modes define `__STRICT_ANSI__` (as gcc) and see only the ISO names unless it defines a feature test macro, so a strict program can still define its own `random` or `strnlen`.
+
+The names are bound to glibc at run time like the ISO ones. `strlcpy` and `strlcat` need glibc 2.38 or later, as the C23 conversion functions do. Choices:
+
+- The XSI `int strerror_r` is not declared (glibc selects it by a symbol redirect to `__xpg_strerror_r`, which NyanCC's declarations cannot express): declare `__xpg_strerror_r` yourself.
+- The `strtol_l` family binds the pre-C23 glibc symbols (no `0b` prefix).
+- `struct tm` always has `tm_gmtoff` and `tm_zone`. glibc spells them `__tm_gmtoff` and `__tm_zone` without `_DEFAULT_SOURCE`; the member names decide compatibility with the declarations the C library is bound with, so they cannot depend on one program's macros.
+- `<signal.h>` is a POSIX header and declares `sigaction`, `kill` and the Linux signal numbers (including `SIGIO`, `SIGPOLL`, `SIGPWR`, `SIGSTKFLT`) unconditionally.
+- `<stdio.h>`'s `struct _IO_FILE` and `struct _G_fpos_t` are glibc's, member for member, so a unit that includes glibc's `<stdio.h>` links with the bundled library units.
+
+## glibc's own headers
+
+NyanCC can compile against glibc's headers instead of, or after, the bundled ones. Use a GNU mode such as `-std=gnu23`: the Linux uapi headers use GNU extensions (`-std=c23` fails in `<linux/stddef.h>` with `expected ',' or ')' in macro parameter list`; ISO-only programs work in strict mode).
+
+```sh
+nyancc -std=gnu23 -isystem /usr/include -isystem /usr/include/aarch64-linux-gnu x.c      # glibc's headers win where both exist
+nyancc -std=gnu23 -idirafter /usr/include/aarch64-linux-gnu -idirafter /usr/include x.c  # bundled first, glibc for the rest
+```
+
+For amd64 on a Debian or Ubuntu x86-64 host the multiarch directory is `/usr/include/x86_64-linux-gnu`. glibc's `bits/` headers are architecture specific, so another architecture's directory must not be used. `<unistd.h>`, `<sys/types.h>`, `<sys/stat.h>`, `<fcntl.h>`, `<sys/time.h>`, `<sys/wait.h>`, `<pthread.h>`, `<sys/prctl.h>`, `<dirent.h>` and the rest of glibc's headers come only from glibc; NyanCC bundles no `sys/` headers. What makes it work:
+
+- **Compiler-owned headers.** An angle-bracket `#include <stdc-predef.h>` does nothing, even when a search directory holds the file (glibc's `<features.h>` includes it): glibc's copy redefines `__STDC_IEC_559__` and `__STDC_IEC_60559_BFP__`, which NyanCC predefines and no program may redefine (6.10.10.1). gcc preincludes that header the same way. `<setjmp.h>` and `<ucontext.h>` are found in NyanCC's own set first, whatever the order of the search paths, because they declare compiler built-ins (`setjmp`, `getcontext`, ...) that glibc's copies do not.
+- **Macro redefinition in system headers.** System headers (`-isystem`, `-idirafter` and NyanCC's own) may redefine a macro with a different replacement list; the new definition replaces the old one silently, as in gcc (glibc's `<math.h>` and NyanCC's `<float.h>` both define `INFINITY` and `NAN`). In other files it is still an error. glibc's `<math.h>` uses `__builtin_*` only under `__GNUC__`, which NyanCC does not define, so its macros need none.
+- **128-bit types.** `__uint128_t` for `<asm/sigcontext.h>`, and the other GNU extensions of `-std=gnu23`.
+- **Shared types.** The types that the bundled library units share with a program are glibc's, member for member, so a program built with glibc's headers links with them: `FILE` (`struct _IO_FILE`), `fpos_t`, `siginfo_t` (with `union sigval`), `struct sigaction` (named union member `__sigaction_handler`; `sa_handler` and `sa_sigaction` are macros, as in glibc), `sigset_t`, `struct timespec`, `struct tm`. The guards glibc uses are defined by the bundled headers for the types they declare, so either header may come first. `va_list` is `__gnuc_va_list`-compatible.
+
+Not covered: a strict `-std=c23` program with glibc's POSIX headers (glibc then picks `union __sigval` and `__tm_gmtoff`: use `gnu23`). `jmp_buf` is NyanCC's own type, not glibc's (so is the `ucontext_t` layout inside `<ucontext.h>`), and `pthread_*` types come from glibc. See also [Headers and libc](../guides/headers-and-libc.mdx).
+
+## J.1 Unspecified behaviour a program can observe
+
+| Item | Behaviour |
+|---|---|
+| Order of evaluation | Left to right for function arguments, binary operands, initializer lists (including designated ones), `printf` arguments and comparison operands. The callee expression is evaluated before its arguments. For simple assignment the right operand is evaluated before the subscript on the left (`arr[t(1)] = t(2)` evaluates 2 then 1, while gcc does 1 then 2); for compound assignment, left then right. `sizeof` of a VLA type evaluates its size expression; `_Generic` does not evaluate its controlling expression. The same under both ABIs. |
+| Padding bytes | Structure and union copies copy padding. A fresh automatic structure's padding is zero here (gcc `-O0` leaves garbage), and static and initialized ones are zero. The bytes of a union beyond the stored member are zero. |
+| String literals | Identical literals within one translation unit are one object; not shared across units. See [Read-only data](#read-only-data). |
+| Argument passing and layout | Follow the platform C ABI (AAPCS64, System V) for the C entry ABI, and the NyanJIT Go ABI for the Go entry ABI. Both give the same program results in every probe. |
+
+## J.2 Undefined behaviour: what NyanCC does
+
+Not required, but programs depend on it:
+
+| Case | Result |
+|---|---|
+| Signed overflow | Wraps. |
+| Division by zero, `INT_MIN / -1` | Follow the hardware ([J.3.6](#j36-integers)). |
+| Shifts out of range | Saturate: see [J.3.6](#j36-integers). |
+| Out-of-range floating to integer conversion | Saturates for `float` and `double` on both targets (NaN converts to 0, raising `FE_INVALID`). For `long double` the arm64 library call saturates, while amd64 x87 gives the "integer indefinite" value: `(int)1e30L` is `INT_MAX` on arm64 and `INT_MIN` on amd64. |
+| Null dereference | Faults with SIGSEGV. |
+| Writing a string literal or a `const` object with static storage | Faults with SIGSEGV in compiled outputs; succeeds under the JIT. |
+| `abort()` in run mode | Ends by SIGABRT (status 134) under the `nyancc` driver; prints Go's crash report (status 2) in an embedding Go program ([J.3.3](#j33-environment)). |
+| Constant expressions that would overflow in a static initializer | Diagnosed: `(int)(float)2147483647`, `(float)1.5e300`. |
+
+## Annex H
+
+Annex H is normative only for an implementation that defines `__STDC_IEC_60559_TYPES__`. NyanCC does not define it, and defines neither `__STDC_IEC_60559_DFP__` nor `__STDC_IEC_60559_COMPLEX__`. So no Annex H type, macro or function is required and none is provided: `_Float16`, `_Float32`, `_Float64`, `_Float128`, `_Float32x` and `_Decimal*` are rejected as unknown identifiers or unsupported. N3220 has no language-independent-arithmetic annex, so the consistency checks asked for there are covered by J.3.6 and J.3.7: overflow, division and shift behaviour is the same in constant expressions and at run time, and under both entry ABIs, on each target. The only differences between targets are the hardware-defined cases listed on this page.
+
+## Known inconsistencies between targets or entry ABIs
+
+- Between the C and Go entry ABIs: none found.
+- Between arm64 and amd64: plain `char` (the default; the flags change it) and `wchar_t` signedness, `long double` format, `jmp_buf` and `fexcept_t` sizes, `FE_*` values, out-of-range `long double` to integer, `INT_MIN / -1` and division by zero (hardware), `feraiseexcept` inexact, and the sign of the default NaN produced by `0.0/0.0` (arm64 `nan`, amd64 `-nan`, as the hardware does). All as gcc does on the same targets.
+
+## Clean-up and unwinding (extensions)
+
+These are NyanCC extensions, described in [Clean-up and unwinding](../language/cleanup-and-unwinding.mdx), [setjmp and contexts](../language/setjmp-and-contexts.mdx) and [Signal safety](../language/signal-safety.mdx). The limits and choices they fix:
+
+| Item | Value or behaviour |
+|---|---|
+| Payload of `raise` | At most 256 bytes (`NYANCC_UNWIND_PAYLOAD_MAX`); larger is a compile error. |
+| Exceptions in flight or being handled per thread | At most 8. |
+| Clauses of one `try` | At most 8 (a run-time stop beyond that). |
+| Records | One chain per thread and per `makecontext` stack. A function registers one record when it has clean-up, `defer`, VLA or `try` scopes and a call that may raise. |
+| `catch (&tag)` with one argument | Refused: a compile error by the length of the spelling, a run-time stop for other four-character spellings. |
+| `break` and `continue` in a `try` body | Refer to the enclosing loop (`[[nyancc::scope]]`). |
+| Values of non-volatile locals after `longjmp` or a second return | The value at the time of the jump, for `setjmp`, `sigsetjmp`, `getcontext`, `swapcontext` and `try`, in every build. Only objects that can change after the call and are read after the second return are kept in memory. |
+| Boundary functions | A function entered from outside the chain (address taken, `extern "Go"` entry, exported function other than `main`, `_start` and the generated start routine) reads its return address in its prologue. If the address is in the code of the program's own functions it is an ordinary frame; otherwise it pushes a boundary record. The code that counts: in the JIT the ranges of the `Program`'s functions (another `Program` is native); in `-emit-object`, `-o`, freestanding and shared-object output the section `nyancc_text`; nothing in Go assembly and `.syso`, where every address-taken function and every `extern "Go"` entry is a boundary. Entries behind an adapter (variadic or record signatures, more arguments than registers, large frames) and objects that do not use unwinding stay boundaries for their callers. |
+| `[[nyancc::unwind_defer]]`, `[[nyancc::unwind_skip]]` | Not implemented. |
+| Thread exit with live scopes | Stops the program when the program creates threads (`thrd_create` or `pthread_create` referenced). Programs without thread creation, freestanding programs and Go assembly have no guard. |
+| libc `pthread_cancel` and C++ exceptions through NyanCC frames | libgcc's unwinder can pass through them (objects carry `.eh_frame`) but runs no NyanCC clean-up and catches nothing. A `pthread_cancel` of a thread with a live scope ends in the thread-exit guard. |
+| libc `setcontext` and `swapcontext` | Undefined on a NyanCC context; not interposed in `-o` executables. |
+| Diagnostics from macros | An error about an attribute built by macros names each expansion (`in expansion of macro "CLEAN" at m.c:3:3`). Other diagnostics (pragmas, STDC) do not carry the macro note. |
+
+### Go ABI functions and goroutines
+
+`[[nyancc::go_abi]]` and `<nyancc/go.h>` exist only in JIT programs: `-o`, `-c`, `-emit-object`, `-emit-go-system-stack`, `-emit-syso`, `-emit-go-asm`, `-emit-go-decl` and `-emit-raw` refuse them with the position and the reason. The implementation-defined choices (which signatures, which objects, thread pinning, unwinding, Go releases) are listed on [Go ABI functions](../go/go-abi.mdx) and [Goroutines and channels](../go/goroutines.mdx). Notable ones: a `go_abi` function has no C entry; a cross-call to C costs about 160 ns; a `go_chan` is an `unsigned long` made of a generation and an index (32 and 32 bits on LP64; 12 and 20 on 386); element sizes of 1, 2, 4 and 8 bytes use Go channels of the matching integer type, 0 bytes `chan struct{}`, and others byte arrays.
+
+## `.eh_frame` (call frame information)
+
+NyanCC's ELF objects describe their frames in `.eh_frame`, so that libgcc's unwinder (`_Unwind_Backtrace`, glibc's `backtrace()`), gdb and `perf --call-graph=dwarf` can walk through generated code. It is on by default for `-c`, `-emit-object`, `-o` (hosted and `-ffreestanding -nostdlib`) and the Go system-stack object, on amd64, arm64 and 386. `-fno-asynchronous-unwind-tables` (or `-fno-unwind-tables`) leaves it out: the object then has the sections it had without the feature, byte for byte. `-fasynchronous-unwind-tables` and `-funwind-tables` turn it back on, and the last of the four wins. An object is all or nothing: any translation unit of it with the flag off leaves the section out for the whole object.
+
+**What is written.** One CIE per object (version 1, augmentation `zR`, FDE pointers `DW_EH_PE_pcrel|sdata4`) and one FDE per function of the object that has machine code. One source function can have several FDEs: the entry `f`, `$body$f`, `$frame$...`, the frame-storage trampoline, the capture entry of a variadic definition, and outbound call adapters. An FDE covers exactly its piece's instructions and its `pc_begin` is a PC-relative relocation against the section symbol, which is also correct in a shared object. The tables are NyanJIT's [frame tables](/nyanjit/advanced/frame-tables), exact at every instruction boundary, not only at calls: prologues and epilogues, probed large frames, resume points and checkpoints, so a signal or a sampling profiler can unwind from any instruction. The functions whose bytes NyanCC writes itself have tables written next to the bytes (variadic C entries, the frame-storage trampoline, the outbound call adapters, thread-local accessors, the x87 `long double` helpers, the freestanding TLS helpers and the freestanding process entry `__nyancc_freestanding_start`, which marks the return address undefined: the end of the call stack). The section is `SHT_PROGBITS`, `SHF_ALLOC`, aligned to the pointer size, with `.rela.eh_frame` (`.rel.eh_frame` on 386). It has no zero terminator, as in gcc's objects; `crtend.o` supplies it in a hosted image. There is no LSDA and no personality routine.
+
+**Linked images.** The driver passes `-Wl,--eh-frame-hdr` for `-o`, hosted and `-nostdlib` alike, so the image has `.eh_frame_hdr` and `PT_GNU_EH_FRAME`, and `dl_iterate_phdr` lookups (libgcc, glibc's `backtrace()`) find the FDEs; no `__register_frame` is needed. A user who links `-c` objects himself must keep gcc's own default (`--eh-frame-hdr` is on for dynamic links) or pass it for a static link.
+
+**Functions without an FDE.** An unwinder that reaches a function with no FDE stops there (`_URC_END_OF_STACK`; `backtrace()` returns the frames collected so far). In a normal build: the never-executed pad of the section `nyancc_text` (amd64, arm64); the Go register ABI gateways of the Go system-stack object (hand-written, entered from Go, which unwinds with its own tables); outbound call adapters with a dynamically aligned frame (amd64, stack alignment above 16) or with a stack-argument area of 4096 bytes or more on arm64. `-emit-go-asm` has no `.eh_frame` (the Go runtime unwinds Go assembly with its own tables), and neither has `-emit-syso` (Bao discards it, and the Go runtime does not read it). `[[nyancc::go_abi]]` functions have none either; the Go runtime unwinds them.
+
+**What a backtrace shows.** Verified on arm64 and on x86-64: `_Unwind_Backtrace` and `backtrace()` called from plain gcc code (and, for `-o`, from NyanCC code) walk through NyanCC frames of every shape (a frame of 30000 bytes, `alloca`, a VLA, ten values kept across a call, a leaf that faults in a signal handler, glibc's `qsort` calling back) up to `_start`. gdb's `bt` works on arm64. The frames that NyanCC splits (`$body$f` entered from `f`) appear as separate frames with those local symbol names; they are in the static symbol table only, so `dladdr` and `backtrace_symbols` report the nearest exported symbol before them. For 386 the section is checked with readelf and an independent decoder; no libgcc run was possible there.
+
+**Interaction with NyanCC's own unwinding.** `try`/`raise`, clean-ups, `defer`, `setjmp`/`longjmp` and `-funwind-longjmp` use the records of their own chain and never read `.eh_frame`; the section changes none of their behaviour.
+
+## Stack frame size of object output
+
+NyanCC adds no frame check of its own. NyanJIT probes every frame over 4,096 bytes in all contexts: it touches the stack downward from the entry stack pointer every 4 KiB or less and at the frame bottom, with the stack pointer unchanged, and then moves it once, so a frame cannot step over a guard page. Frames of 4 KiB or less are unchanged. Objects are emitted with a 1 MiB frame cap (`StackPolicy.BytesAvailable`); a function over it is refused with `call frame N exceeds the M bytes StackPolicy.BytesAvailable allows`. Large local arrays that NyanCC moves into its own probed storage are separate from this.
+
+## Read-only data
+
+In `-emit-object`, `-o` (hosted and `-ffreestanding -nostdlib`) and `-emit-syso` outputs (all the ELF emitter) the following go to `.rodata`: string literals (narrow and wide), `__func__`, and every object with static storage duration whose type is `const`-qualified (including `const` arrays, a `const` record, `constexpr` objects, file-scope compound literals of `const` type, and a `const` object with no initializer, which holds zeros), thread-local objects excepted. A `const` object with a `volatile` or `_Atomic` member or element type (`const volatile int`, `const struct { volatile int b; }`) stays in `.data` or `.bss`: hardware or other code may change it. Mutable objects stay in `.data`, `.bss`, `.tdata` and `.tbss`.
+
+A `const` object that holds addresses (`const char *const names[] = {"a", "b"}`, a `const` pointer to a function or object) needs relocations. In a position-independent executable (the default for the system linker) that would put text relocations in `.rodata`, so these objects go to `.data.rel.ro` instead: the linker places it in the RELRO segment and the dynamic loader makes it read-only after relocation, so a write still faults at run time. `.data.rel.ro` carries the W flag in the object file, which is what the linker expects. The `-ffreestanding -nostdlib -o` executable is always linked static and non-PIE, so its address-holding `const` objects stay in `.rodata`. A freestanding `-emit-object` is placed in `.data.rel.ro` like any other object, since the caller may link it as a PIE.
+
+`-emit-go-asm` writes `const` objects and string literals with `GLOBL ..., RODATA|NOPTR`; the rest `NOPTR`. Pointers inside such symbols are fine (the Go linker relocates them). The `.syso` path is the same ELF object, so it gets `.rodata`.
+
+The JIT keeps all data writable. Its static storage is Go heap memory (pinned byte slices), which cannot be write-protected without affecting neighbouring heap objects, and a stray write would then kill the host Go process with a fatal signal instead of corrupting a string.
+
+Writing to a read-only object is undefined behaviour in C (6.4.5p7, 6.7.4p6); the fault is a consequence, not a guarantee. Identical string literals of a translation unit are merged into one object (the order and sharing of string literals is unspecified); separate translation units each keep their own copy, and the system linker does not merge them.
+
+## Linkage and layout attributes
+
+In the GNU modes these GNU attributes have an effect:
+
+| Attribute | Effect |
+|---|---|
+| `aligned(n)` | A power of two up to 65536 (no argument means 16), on objects, members and struct and union definitions. Automatic objects support up to 64. Refused on a function, and on a typedef that would raise the alignment of a non-record type. |
+| `packed` | On struct and union definitions and members, bit-fields included. Accepted in every mode. |
+| `mode(QI\|HI\|SI\|DI\|word\|pointer\|byte)` and the `SF`, `DF` modes | The integer or floating type of that size, on typedefs, objects and members. `TI` is refused. |
+| `section("name")` | Object output only: an extra section for objects and functions. Refused on a function in a program that uses unwinding or `setjmp`. |
+| `weak` | Defined and undefined symbols are ELF `WEAK`. |
+| `alias("target")` | A second symbol for a function or object defined in the same program. |
+| `used` | Accepted. Every definition is emitted anyway. |
+
+`asm("name")` after a declarator sets the link name of the entity (glibc's `__REDIRECT`).
+
+`visibility`, `cold`, `hot`, `format`, `nonstring`, `fallthrough`, `counted_by` and some others are accepted and ignored. Unknown attributes are ignored with the warning `unknown-attribute`. `constructor`, `destructor`, `ifunc`, `naked`, `weakref`, `ms_abi`, `sysv_abi`, `regparm`, `no_caller_saved_registers`, `tls_model` and `scalar_storage_order` are rejected with `unsupported attribute '...'; nyancc does not implement it`, and `__has_attribute` answers 0 for them. NyanCC objects carry no debug information, no BTI or PAC notes, and no `.init_array`.

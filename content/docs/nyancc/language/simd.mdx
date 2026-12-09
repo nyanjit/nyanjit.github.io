@@ -1,0 +1,244 @@
+---
+title: SIMD and vector types
+description: GNU vector types, the portable vector built-ins, Arm NEON intrinsics and the x86 SSE and AVX intrinsics that NyanCC supports, with their feature switches and limits.
+---
+
+NyanCC supports SIMD in three layers:
+
+1. **GNU vector types.** `__attribute__((vector_size(N)))` makes a vector of lanes. Arithmetic, comparisons, subscripts and casts work lane by lane. This layer is portable across arm64, amd64 and 386.
+2. **Portable built-ins.** `__builtin_shuffle`, `__builtin_shufflevector`, `__builtin_convertvector` and `__builtin_elementwise_*` cover permutations, conversions and element-wise min, max, abs, saturating arithmetic and square root.
+3. **Target intrinsics.** `<arm_neon.h>` on arm64, and `<immintrin.h>` (SSE through AVX2) on amd64.
+
+<Callout type="warn" title="Partial coverage">
+The intrinsic headers cover the subsets described below, not the whole instruction sets. A name that is not provided is an error that names it. MMX (`__m64`), AVX-512, FMA, BMI, AES and PCLMUL are not available.
+</Callout>
+
+The features need a GNU language mode (`-std=gnu23`, `gnu17` or `gnu11`). The intrinsic headers use statement expressions and the vector built-ins, so a strict `-std=c23` compile of `#include <emmintrin.h>` is an error (`needs the GNU extensions`). Code that tests `__SSE2__` or `__ARM_NEON` takes its portable path in the strict modes.
+
+## Vector types
+
+```c
+typedef int   i32x4 __attribute__((vector_size(16)));
+typedef float f32x4 __attribute__((vector_size(16)));
+```
+
+The attribute applies to the element type. The size is in bytes: a power of two that is a multiple of the element size, at most 512. Element types are `char`, `signed char`, `unsigned char`, `short`, `int`, `long`, `long long` and their unsigned forms, `float` and `double`. Enumerations, `_Bool`, `_BitInt`, `long double`, complex types and pointers are refused. `sizeof` is the size in bytes; `_Alignof` is `min(N, 16)`, except for the amd64 layouts described [below](#x86-target-switches).
+
+Operations follow gcc's rules for vectors in C:
+
+| Construct | Behaviour |
+|---|---|
+| `+ - * / % & \| ^ << >>`, unary `+ - ~` | Lane by lane. The result has the type of the first operand. `%`, the bit operations and shifts need integer lanes. |
+| Scalar with vector | The scalar is broadcast to every lane, on either side (`2 * v`). It must convert to the lane type without losing a value that gcc considers unsafe. |
+| `== != < <= > >=` | A vector of signed integer lanes, `-1` where true and `0` where false. |
+| `v[i]` | One lane; an lvalue when `v` is. Out-of-range constant indices warn. |
+| `(T)v` | A cast between vector types of the same size reinterprets the bytes. Use `__builtin_convertvector` to convert values. |
+| `{a, b, c, d}` | Initializer, also in compound literals and static data. Lanes not written are zero. |
+| `c ? v1 : v2` | Allowed with a scalar condition and two vectors of the same type. |
+
+Assignment between vector types needs the same lane type and count: `int` and `unsigned` vectors are different types, and there is no `-flax-vector-conversions`. `&&`, `||`, `!` and a vector as the condition of `if` or `while` are errors. `typeof`, `_Generic`, arrays of vectors, pointers to vectors and records holding vectors work. Clang's `ext_vector_type` and `v.xyzw` swizzles are not supported.
+
+```c title="vec.c"
+#include <stdio.h>
+
+typedef int i32x4 __attribute__((vector_size(16)));
+
+int main(void) {
+    i32x4 a = {1, 2, 3, 4}, b = {10, 20, 30, 40};
+    i32x4 c = a + b * 2;                                  /* lane by lane */
+    i32x4 rev = __builtin_shuffle(c, (i32x4){3, 2, 1, 0});
+    printf("%d %d %d %d\n", rev[0], rev[1], rev[2], rev[3]);
+}
+```
+
+```sh
+nyancc -std=gnu23 vec.c
+```
+
+```text
+84 63 42 21
+```
+
+### How vectors are compiled
+
+On arm64 and amd64, a vector of 2 to 64 bytes with at least two lanes is a native NyanJIT vector value, so the operations become SIMD instructions where the target has them (NEON, SSE2). Wider vectors are split into 128-bit pieces. Integer division and remainder, and operations that the baseline instruction set lacks, run lane by lane with the same results. On 386 every vector is held in memory and each operation is scalar code over the lanes, so vector code is correct but not fast there. Vectors of one lane and vectors over 64 bytes use the same scalar fallback on every target.
+
+Floating-point vector operations use the current rounding mode and raise no flags you can observe. Under `#pragma STDC FENV_ACCESS ON` float lanes are computed one at a time so that rounding and exceptions are honoured.
+
+`vector_size` is available on amd64, arm64 and 386. The other targets refuse it.
+
+## Portable built-ins
+
+These names exist in the GNU modes on every target that supports vectors. `__has_builtin(name)` tells.
+
+| Built-in | Meaning |
+|---|---|
+| `__builtin_shuffle(v, mask)`, `__builtin_shuffle(a, b, mask)` | gcc's shuffle. `mask` is an integer vector with the same lane count and lane width; indices wrap (`mask[i] mod n`, or `mod 2n` for two inputs). A constant mask (a compound literal of constants) becomes a fixed permutation. |
+| `__builtin_shufflevector(a, b, i0, ..., ik-1)` | Clang's form. The indices are constants in `[-1, 2n)`; `-1` is an undefined lane (it reads lane 0 here). The result has `k` lanes, a power of two. Two vectors are always required; pass `a` twice for one input. |
+| `__builtin_convertvector(v, T)` | Converts every lane to the lane type of the vector type `T`, with C conversion rules (no saturation). The lane counts must match. |
+| `__builtin_elementwise_min`, `_max`, `_abs`, `_add_sat`, `_sub_sat`, `_sqrt` | Clang's element-wise built-ins, on vector operands only. Float `min` and `max` ignore a NaN operand. `add_sat` and `sub_sat` need integer lanes. `sqrt` is refused under `FENV_ACCESS`. |
+
+```c title="convert.c"
+#include <stdio.h>
+
+typedef float f4 __attribute__((vector_size(16)));
+typedef int   i4 __attribute__((vector_size(16)));
+
+int main(void) {
+    f4 f = {1.5f, 2.5f, 3.5f, 4.5f};
+    i4 n = __builtin_convertvector(f, i4);      /* truncates toward zero */
+    i4 big = (i4)(n > 2);                       /* -1 where true */
+    f4 root = __builtin_elementwise_sqrt(f);
+    printf("%d %d %d %d | %d %d %d %d | %.3f\n",
+           n[0], n[1], n[2], n[3], big[0], big[1], big[2], big[3], root[3]);
+}
+```
+
+```text
+1 2 3 4 | 0 0 -1 -1 | 2.121
+```
+
+## Arm NEON
+
+On arm64 in the GNU modes, `<arm_neon.h>` is available and `__ARM_NEON` is 1. The header provides 64-bit and 128-bit vectors of fixed-width signed and unsigned integers, `float32_t` and `float64_t`, with intrinsics for:
+
+- contiguous loads and stores, duplication and constant lane access;
+- bit reinterpretation between vector types;
+- arithmetic, bitwise operations, comparisons and saturating integer arithmetic;
+- immediate shifts and inserts, lane permutations (`vzip1q_u8` and the like);
+- narrowing, widening and widening multiply-accumulate;
+- several horizontal reductions, and the structure loads `vld2q_u16` and `vld4q_u8`, which deinterleave in memory order.
+
+Immediate operands must be integer constant expressions in the instruction's range. Intrinsics are macros, so they have no address, and arguments are evaluated once. Floating-point minimum, maximum, square root and horizontal sums are refused under `FENV_ACCESS` or a static rounding pragma. Polynomial and half-precision types and optional instruction extensions are not provided.
+
+```c title="neon.c"
+#include <arm_neon.h>
+#include <stdio.h>
+
+int main(void) {
+    uint8_t a[16], b[16], c[16];
+    for (int i = 0; i < 16; i++) { a[i] = 200 + i; b[i] = 100; }
+    vst1q_u8(c, vqaddq_u8(vld1q_u8(a), vld1q_u8(b)));   /* saturating add */
+    printf("%d %d\n", c[0], c[15]);
+}
+```
+
+```text
+255 255
+```
+
+## x86 intrinsics
+
+On amd64 in the GNU modes, include `<immintrin.h>` or `<x86intrin.h>` (or one header per level: `<xmmintrin.h>`, `<emmintrin.h>`, `<pmmintrin.h>`, `<tmmintrin.h>`, `<smmintrin.h>`, `<nmmintrin.h>`, `<popcntintrin.h>`). The intrinsics are the Intel names with the Intel semantics, built on the vector types above. The headers are written for NyanCC; they are not copies of gcc's.
+
+| Level | Provided |
+|---|---|
+| SSE, SSE2 | About 100 and 225 intrinsics: packed and scalar float and double arithmetic, comparisons, conversions, loads and stores, shuffles, and the integer operations on `__m128i` (add, subtract, saturating forms, multiplies, shifts, packs, unpacks, `movemask`). Always on for amd64. |
+| SSE3 | Horizontal add and subtract, `addsub`, duplicate moves, `_mm_lddqu_si128`. |
+| SSSE3 | The 16 packed integer intrinsics: absolute value, sign, horizontal add, `_mm_shuffle_epi8`, `_mm_alignr_epi8`, `maddubs`, `mulhrs`. |
+| SSE4.1 | Integer min and max, widening, packing, multiplies, blends, lane insert and extract, dot products and rounding (`_mm_floor_ps`, `_mm_ceil_pd`, ...). |
+| SSE4.2, POPCNT | `_mm_cmpgt_epi64`, the `_mm_cmpistr*` and `_mm_cmpestr*` string comparisons, `_mm_crc32_u8/u16/u32/u64`, `_mm_popcnt_u32`, `_mm_popcnt_u64`. |
+| AVX, AVX2 | 256-bit `__m256`, `__m256d` and `__m256i`: arithmetic, comparisons (`_mm256_cmp_ps` with all 32 predicates), permutes, blends, broadcasts, masked loads and stores, 128-bit lane extract and insert, and for AVX2 the integer operations, variable shifts and gathers. |
+
+### x86 target switches
+
+SSE2 is the baseline of amd64. The higher levels are switches, as in gcc:
+
+| Option | Defines |
+|---|---|
+| `-msse3`, `-mssse3`, `-msse4.1`, `-msse4.2` | `__SSE3__`, `__SSSE3__`, `__SSE4_1__`, `__SSE4_2__` (and `__CRC32__`, `__POPCNT__` for SSE4.2). Each also enables the levels below it. |
+| `-mpopcnt` | `__POPCNT__`, independently of SSE4.2. |
+| `-mavx`, `-mavx2` | `__AVX__`, `__AVX2__`, with the SSE levels they imply. |
+| `-mno-sse3`, `-mno-ssse3`, `-mno-sse4.1`, `-mno-sse4.2`, `-mno-popcnt`, `-mno-avx`, `-mno-avx2` | Turn a level off. Switches apply in order and the last one wins: `-msse4.1 -mno-ssse3` leaves SSE3. |
+
+The switches work only for amd64 targets. The macros `__SSE__`, `__SSE2__`, `__SSE_MATH__` and `__SSE2_MATH__` are defined for amd64 in the GNU modes. `__MMX__`, `__FMA__`, `__BMI__` and the other feature macros are never defined.
+
+A single function can use a higher level without changing the whole unit, by `__attribute__((target("avx2")))` (also `"sse3"`, `"ssse3"`, `"sse4.1"`, `"sse4.2"`, `"popcnt"`, `"avx"`, and `"no-..."` forms). The attribute lets the function call those intrinsics. It does not change the preprocessor macros, so test the macro for the unit and use the attribute for dispatch:
+
+```c title="dispatch.c"
+#include <immintrin.h>
+#include <stddef.h>
+
+__attribute__((target("avx2")))
+static long sum_avx2(const int *p, size_t n) {
+    __m256i acc = _mm256_setzero_si256();
+    size_t i = 0;
+    for (; i + 8 <= n; i += 8)
+        acc = _mm256_add_epi32(acc, _mm256_loadu_si256((const __m256i *)(p + i)));
+    int lane[8];
+    _mm256_storeu_si256((__m256i *)lane, acc);
+    long s = 0;
+    for (int k = 0; k < 8; k++) s += lane[k];
+    for (; i < n; i++) s += p[i];
+    return s;
+}
+
+static long sum_sse2(const int *p, size_t n) {
+    __m128i acc = _mm_setzero_si128();
+    size_t i = 0;
+    for (; i + 4 <= n; i += 4)
+        acc = _mm_add_epi32(acc, _mm_loadu_si128((const __m128i *)(p + i)));
+    int lane[4];
+    _mm_storeu_si128((__m128i *)lane, acc);
+    long s = lane[0] + lane[1] + lane[2] + lane[3];
+    for (; i < n; i++) s += p[i];
+    return s;
+}
+
+long sum(const int *p, size_t n) {
+    if (__builtin_cpu_supports("avx2"))
+        return sum_avx2(p, n);
+    return sum_sse2(p, n);
+}
+```
+
+```sh
+nyancc -std=gnu23 -target amd64 -c dispatch.c -o dispatch.o
+```
+
+### Runtime feature queries
+
+`__builtin_cpu_supports("avx2")` works on amd64 and 386 in the GNU modes. The argument is a narrow string literal naming `sse2`, `sse3`, `ssse3`, `sse4.1`, `sse4.2`, `popcnt`, `avx` or `avx2`; an unknown name is an error. Treat the result as a boolean. It reports the CPU the code runs on, whatever switches compiled the caller. For AVX and AVX2, the operating system must also save the vector registers. `__builtin_cpu_init()` needs no work. Programs that are compiled in memory without being bound to a process (`LowerSource`, raw `EmitSource`), and Go assembly and Go object entries, reject the query.
+
+### Semantics that differ from the hardware
+
+- `_mm_cvtps_epi32`, `_mm_cvtpd_epi32` and the scalar `_si32`/`_si64` conversions always round to nearest even; NyanCC does not model MXCSR. `_mm_getcsr`, `_mm_setcsr` and the `_MM_SET_*` macros are not provided. Out-of-range results are the hardware's "integer indefinite" value (`0x80000000`).
+- `_mm_min_ps` and `_mm_max_ps` follow `minps` and `maxps`: a NaN or equal operands return the second operand.
+- Aligned loads and stores do not fault on a misaligned address. Non-temporal stores are ordinary stores, `_mm_prefetch` does nothing, and the three fences are one sequentially consistent fence.
+- Reciprocal and reciprocal-square-root estimates use the hardware estimate, whose low bits differ between CPU models.
+- Rounding and some arithmetic intrinsics (`_mm_floor_ps`, dot products, the AVX comparisons and conversions, the SSE3 horizontal operations) are refused under `FENV_ACCESS` or a static rounding pragma, because the exception flags cannot be guaranteed.
+- Gathers are done lane by lane and have no fault-restart state. The undefined-value constructors (`_mm_undefined_si128`) return zero.
+
+### Not provided
+
+- `__m64` and everything that takes or returns it (the MMX forms), and `<mmintrin.h>`.
+- `<wmmintrin.h>`, `<ammintrin.h>`, `<avx512fintrin.h>`, `<fmaintrin.h>`, `<bmiintrin.h>`, `<bmi2intrin.h>` and `<lzcntintrin.h>`: including one is an error. `x86intrin.h` has no `__rdtsc` or `_bit_scan_forward`.
+- `_mm_clflush`, and the raw `__builtin_ia32_*` names that the headers do not use.
+- On arm64 and 386 the x86 headers are an error (`available only when the target is amd64`), and so are the x86 switches.
+
+## Calling conventions and Go boundaries
+
+Vector parameters and results follow the System V and AAPCS64 vector rules, so functions can be called across objects compiled by gcc, with these exceptions:
+
+- On amd64 without AVX, a vector of 32 bytes or more goes in memory, as gcc does without `-mavx`. NyanCC has no YMM calling convention: with AVX enabled, a fixed parameter or result that needs a YMM register is rejected, including a 32-byte record wrapper. Code can still use 256-bit values locally and pass pointers to them.
+- On 386 a vector travels in the argument words like a structure.
+- Vectors cannot cross into Go. `[[nyancc::go_abi]]` signatures, `extern "Go"` entries and call-outs, `-emit-go-asm` and `-emit-syso` entries, and host calls (`Program.Call`, `CallWithRecords`) of a function that takes or returns a vector are refused (`vector type, which Go has no type for`). Pass a pointer to C memory instead. A Go layout check of a record that holds a vector is refused too.
+- AVX raises the alignment of a 32-byte vector to 32 bytes in the translation unit. The unaligned typedefs `__m256_u`, `__m256d_u` and `__m256i_u` have alignment 1.
+
+## Portable code
+
+Pick a path with the feature macros and keep a plain C fallback:
+
+```c
+#if defined(__ARM_NEON)
+#include <arm_neon.h>
+/* NEON path */
+#elif defined(__SSE2__)
+#include <emmintrin.h>
+/* SSE2 path */
+#else
+/* portable C path, or GNU vector types */
+#endif
+```
+
+PostgreSQL's `port/simd.h` and the zstd and lz4 SSE2 code paths compile this way, in both the arm64 NEON and the amd64 SSE2 form. See [Real-world code](./real-world.mdx).

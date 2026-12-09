@@ -1,0 +1,211 @@
+---
+title: Go ABI functions
+description: 'Compile C functions as managed Go functions with [[nyancc::go_abi]], call Go from C with extern "Go", and choose the entry convention with -abi go.'
+---
+
+NyanCC can generate code for two calling conventions, the platform C ABI and Go's internal register ABI. Three features expose that choice:
+
+| Feature | What it does |
+|---|---|
+| `extern "Go"` | Marks a definition as a Go entry, or a declaration as a call-out to a Go function. |
+| `-abi go` | Selects the Go entry convention for every exported function of a program or object. |
+| `[[nyancc::go_abi]]` | Compiles the body of a function as a managed Go function that runs on the goroutine stack. |
+
+Only `[[nyancc::go_abi]]` changes how a function body is compiled. The others change how it is entered. This page assumes the JIT: `[[nyancc::go_abi]]` exists only in JIT programs, created with `CompileProgram` ([overview](./overview.mdx#the-jit-in-your-process)).
+
+## Entry convention
+
+A function with external linkage can be entered from Go in two ways. `Program.Call(name, words...)` always works. `Program.GoFunc(name, &fn)` fills a typed Go function variable, which is faster and type-checked; it requires that the function was compiled with a Go entry. A function gets one if:
+
+- its definition is marked `extern "Go"`, or
+- the program was compiled with the Go convention: `nyancc.CompileProgram(units, spec, abi.Go)`, or `-abi go` on the command line, which gives every exported function a Go entry.
+
+```go
+var hypot2 func(float64, float64) float64
+err := prog.GoFunc("hypot2", &hypot2)   // C: extern "Go" double hypot2(double x, double y)
+```
+
+Use Go integer types of the C representation's width and signedness, `float32` or `float64`, `bool`, and `uintptr` for pointers. Functions that take or return records, complex values or `long double` go through `CallWithRecords`, and variadic functions through `CallVariadic`.
+
+A Go entry is not a different function body: it is the same code behind a gateway, or compiled directly as a Go function when the body is simple enough. A function that uses `errno`, thread-local objects or other thread-affine library functions always gets a gateway, because a goroutine can move between OS threads. A C-ABI address is available too: `Program.CEntryAddress(name)`.
+
+The command-line option `-abi c|go` sets the same default for the other output modes:
+
+- `-emit-object -abi go` writes an object whose exported functions use the Go register ABI. They must be leaf functions with scalar, non-variadic signatures; anything else is refused (`Go object entries require leaf functions`).
+- `-emit-object -abi go -go-system-stack` writes an object that has C-ABI bodies, with Go-ABI entry gateways for callers that are already running on the system stack.
+- `-emit-go-asm` and `-emit-syso` are the supported ways to call C from ordinary Go code. `-emit-syso` refuses `-abi go` (`syso output requires the C ABI for the native object`).
+
+For ordinary programs, leave the default alone.
+
+## Go call-outs
+
+An `extern "Go"` prototype with no definition calls a Go function that the host supplies:
+
+```go
+func hostDouble(x int64) int64 { return 2 * x }
+
+prog, err := nyancc.CompileProgramWithSymbols(units, compile.TargetSpec{}, abi.C,
+    nyancc.NativeSymbols{GoFunctions: map[string]any{"host_double": hostDouble}})
+```
+
+```c
+extern "Go" long host_double(long);
+```
+
+The Go function must be a top-level function: not a closure, a method value or a callback (`a Go call-out needs a top-level function, not a closure, a method value or a callback`). Its parameters and result are scalars of the prototype's width and signedness, with `uintptr` for pointers. A Go heap pointer must not cross: the C frame is invisible to the collector. The Go function may block, grow the stack, collect or panic. Only `[[nyancc::go_abi]]` functions can call one.
+
+## `[[nyancc::go_abi]]` functions
+
+```c
+#include <stdlib.h>
+
+extern "Go" long host_double(long);
+
+[[nyancc::go_abi]] long scale(long x) {
+    return host_double(labs(x));
+}
+```
+
+A `go_abi` function is a managed Go function: it runs on the goroutine stack, is registered with the running Go runtime when the program is compiled, calls Go functions directly and C functions through cross-calls. This is what lets C code block on channels and run as [goroutines](./goroutines.mdx) while remaining ordinary scheduled Go code.
+
+```go
+r, err := prog.Call("scale", uintptr(21))  // 42
+```
+
+The `go_abi` spellings are `[[nyancc::go_abi]]`, `[[gnu::nyancc_go_abi]]` and `__attribute__((nyancc_go_abi))`; `__has_c_attribute(nyancc::go_abi)` is 1. Every restriction below is diagnosed at compile time with the function's name and position.
+
+### Where it may appear
+
+- On a function declaration or definition at file scope. Every declaration in every translation unit must carry the attribute.
+- Not on `main`, `inline` functions, signal handlers or functions with the async-signal attributes, and not on a block-scope declaration. [Variadic functions](#variadic-functions) are allowed.
+
+### How callers reach it
+
+A `go_abi` function has no C twin: its body exists once.
+
+- A `go_abi` function with external linkage is a Go entry for `Program.Call` and `GoFunc`. It has no C entry: `CEntryAddress` fails.
+- Only other `go_abi` functions call it, as a direct Go-to-Go call. Recursion and mutual recursion work.
+- Its address cannot be taken, and a C function that calls it is refused:
+
+  ```text
+  m.c:3:25: go_abi function "g" is called from "f", which is not a go_abi function: a Go-ABI body has no C-ABI entry, so only other go_abi functions and Go callers (Program.Call, GoFunc) can enter it
+  ```
+
+- Function pointers to a `go_abi` function and C code that calls one are not available.
+
+### Signatures
+
+An entry with external linkage takes scalars only: integers, pointers, `bool`, enumerations, `float` and `double`, and no more parameters than a Go entry takes on the host (6 on amd64, 8 on arm64 and 386; one fewer in a function that [raises or catches](#unwinding) or is [variadic](#variadic-functions)). Vectors, complex values and `long double` by value are always refused.
+
+A `static` `go_abi` function, which only other `go_abi` functions can call, may also take and return small records by value when [split prologues](#go-release-and-registrations) are available. The record must be flat: members of integer types up to 64 bits, `float` or `double`, and nested records of the same kind. Each scalar member counts as one word against the argument limit. Pointers, arrays, bit-fields, unions, packed or aligned records and atomic members are refused. A record in the signature of an external entry is refused too:
+
+```text
+parameter 1 (struct S) is a record, complex or long double value: by-value aggregates require a nonvariadic static helper and a supported numeric struct; pass a pointer
+```
+
+For anything else, pass a pointer to C memory.
+
+### Variadic functions
+
+A `go_abi` function may be variadic. Its Go entry takes one hidden word after the declared parameters: the address of a block that holds the variable arguments, 8 bytes each (4 on 386). Integers are extended by their signedness after the default promotions, pointers pass their value, and `float` and `double` pass the bits of a double. `va_start`, `va_arg`, `va_copy` and `va_end` work, and the `va_list` can be handed to `vsnprintf` and the other `v*printf` functions of the [libc emulation](../reference/libc-emulation.mdx#stdio).
+
+```c
+#include <stdarg.h>
+
+[[nyancc::go_abi]] long sum(int n, ...) {
+    va_list ap;
+    va_start(ap, n);
+    long s = 0;
+    for (int i = 0; i < n; i++)
+        s += va_arg(ap, long);
+    va_end(ap);
+    return s;
+}
+```
+
+A `go_abi` caller builds the block for each call and frees it after the call returns. The host calls the function with `CallVariadic`:
+
+```go
+r, err := prog.CallVariadic("sum", []uintptr{3},
+    nyancc.VariadicArgument{Word: 10}, nyancc.VariadicArgument{Word: 20}, nyancc.VariadicArgument{Word: 30})
+// r == 60
+```
+
+`Program.Call` and `GoFunc` refuse a variadic `go_abi` function and name `CallVariadic`. Only integers, pointers and doubles can be passed in the variable part, and `va_arg` of a record, complex or `long double` type is a compile error: pass a pointer. `GO(f, ...)` cannot start a variadic function either: start a fixed-parameter `go_abi` function that calls it. There are no variadic `extern "Go"` call-outs.
+
+### Calling C
+
+A call to an ordinary C declaration, to another NyanCC C function, or through a function pointer is a cross-call: about 160 ns (arm64) per call. A loop of many cheap calls is much faster inside one C function that the `go_abi` function calls once. Floats and as many arguments as the host has registers work. A call with a record result, or with a record the C ABI passes by reference (over 16 bytes on arm64), is refused, because its argument block would hold frame addresses.
+
+To call POSIX functions such as `read`, `write`, `sleep` and `accept` without holding an OS thread while they wait, include `<nyancc/libc.h>`; see [Libc emulation](../reference/libc-emulation.mdx).
+
+### Automatic objects
+
+Arrays, records, address-taken scalars, VLAs, volatile and atomic locals, and compound literals are allowed. The goroutine stack can move whenever a call into Go happens, so their addresses obey strict rules:
+
+- An address may be used to access the object, and as an argument of a C call within one expression. The callee works on a copy of the frame's areas for that call: writes reach the object when the call returns. The copy is 16-byte aligned, so an object aligned to more than 16 bytes cannot be passed to C. The callee must not keep the pointer.
+- Storing such an address in a variable, in memory, in a return value, or passing it to a `go_abi` function or a Go call-out is refused, naming the object:
+
+  ```text
+  go_abi function "f": the address of local object "a" is stored in a variable or in memory: the Go stack can move, so a Go-ABI function may use the address of its own objects only to read or write them and as an argument of a C call, within one expression (and the C function must not keep it); keep the data in C memory (calloc, a static object, __nyancc_alloca, ...)
+  ```
+
+- Operands that only form such an address are evaluated after those that call, so the order of evaluation among them differs from other functions (C leaves it unspecified).
+- An object over 65,536 bytes, or a frame over the budget (32 KiB with split prologues, 640 bytes without), is refused.
+
+For data that C code keeps or that Go code reads later, use C memory: `malloc`, a static object, or `__nyancc_alloca`. VLAs and `alloca` blocks in a `go_abi` function are heap-backed, so a pointer to one may be kept in a variable across calls.
+
+### Thread pinning
+
+A `go_abi` function that refers to `errno`, a thread-local object, a thread-affine library function (locale, mutex, signal mask, floating-point environment, thread identity, file locks), or that calls a NyanCC C function which does, holds `runtime.LockOSThread` from its entry to every return. A Go panic or `Goexit` through the frame leaves the goroutine locked until it ends. State carried between invocations is not protected. A pinned goroutine costs an OS thread while it is parked, so keep thread-affine calls out of goroutines that park.
+
+### Unwinding
+
+[Clean-up attributes, `defer`, `try`, `catch`, `raise` and `reraise`](../language/cleanup-and-unwinding.mdx) work in `go_abi` functions in a status form:
+
+- A `go_abi` function never registers a record in the unwind chain. One that raises, tries, or calls one that does takes a hidden context parameter and needs [split prologues](#go-release-and-registrations); at most 32 `try` statements may be active at once. The Go-visible entry makes the context.
+- Phase one is exact among `go_abi` frames: an exception that no `try` catches stops the program at the `raise` with the usual message. Clean-ups run on an exit ladder after phase one.
+- A raise while a clean-up runs during an unwind is a double fault, even when a `try` inside the clean-up would catch it.
+- A call from a `go_abi` function to a NyanCC C function (or through a function pointer), with no frame address among its arguments, goes through a gate. A raise there, through any C frames, is caught by the gate after the C clean-ups have run and handled by the `go_abi` function's `try` statements. An exception that nothing in the Go-ABI frames matches stops the program late: the C clean-ups have run.
+- A call that passes the address of a frame object, or needs the large argument block, is direct. Its callee is a boundary, so a raise that leaves it stops the program (`reached a boundary`).
+- Go code that calls a `go_abi` function never sees an exception: the program stops. C code cannot call a `go_abi` function.
+
+### Refused constructs
+
+`setjmp`, `longjmp`, `getcontext` and the other context functions, and raw system calls are refused:
+
+```text
+go_abi function "f": setjmp, getcontext and the other checkpoint functions are not available: the Go runtime moves Go stacks, so a saved stack position cannot be resumed
+```
+
+`__builtin_frame_address` is a compile error in a `go_abi` function.
+
+### Go release and registrations
+
+- Split prologues: a `go_abi` function may call another one and its frame may grow up to the budget. Without them, a function that calls another `go_abi` function is refused and frames are limited to 640 bytes; the messages say so. The NyanJIT backend enables split prologues for Go 1.26 and 1.27, and `-tags nyanjit_no_split_prologue` turns them off. NyanCC's own build gate for the checks on this page (nested calls, `raise` and `try`, the 32 KiB budget, records by value) is set for Go 1.27, so check the diagnostics on your toolchain: they name the release and the reason when a feature is unavailable. Runaway recursion ends in Go's `goroutine stack exceeds` fatal error.
+- All `go_abi` functions of one `Program` are bound as one group, which uses one of NyanJIT's 4,096 permanent per-process registrations. `Close` unmaps nothing of it. A process that compiles thousands of `go_abi` programs gets `ErrRegistrationLimit` from `CompileProgram`.
+
+### Where it is refused
+
+`[[nyancc::go_abi]]` needs the running Go runtime, so every other output refuses it with the position of the attribute and the reason: `-o`, `-c`, `-emit-object` (also with `-abi go`), `-emit-syso`, `-emit-go-asm`, `-emit-go-decl`, `-emit-raw`. The `nyancc` command's run mode starts `main` as a C function, so it cannot enter a `go_abi` function either; an embedding Go program calls them with `Program.Call` or `GoFunc`.
+
+```text
+nyancc: abi.c:3:11: go_abi function "twice" is available only in JIT programs (CompileProgram, nyancc run): an ELF object (-o, -emit-object) carries no Go runtime frame metadata, so its code cannot be a managed Go function; remove [[nyancc::go_abi]] or run the program in the JIT
+```
+
+## Example: Go-ABI worker with goroutines
+
+```c
+#include <nyancc/go.h>
+
+[[nyancc::go_abi]] void worker(go_chan in, go_chan out) {
+    long *v = __nyancc_alloca(sizeof *v);
+    while (go_chan_recv(in, v)) {
+        *v *= 2;
+        if (!go_chan_send(out, v)) return;
+    }
+    go_chan_close(out);
+}
+```
+
+See [Goroutines and channels](./goroutines.mdx) for the whole program.

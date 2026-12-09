@@ -1,0 +1,181 @@
+---
+title: Cross-compiling
+description: Write objects and executables for another architecture or operating system with -target, and see what each target supports.
+---
+
+NyanCC is its own cross compiler: every supported architecture is built into the one binary, and `-target` selects which one a command generates. No separate toolchain install is needed to write an object file.
+
+```sh
+$ nyancc -c -target amd64 hello.c -o hello-amd64.o
+$ file hello-amd64.o
+hello-amd64.o: ELF 64-bit LSB relocatable, x86-64, version 1 (SYSV), not stripped
+```
+
+## Naming a target
+
+`-target T`, `-target=T`, `--target T` and `--target=T` are equivalent. `T` is either an architecture name or a GNU triple:
+
+| Architecture | Also accepted |
+|---|---|
+| `arm64` | `aarch64`, `armv8`, `arm64e`, `aarch64-linux-gnu` |
+| `amd64` | `x86_64`, `x86-64`, `x86_64h`, `x86_64-pc-linux-gnu` |
+| `386` | `i386`, `i486`, `i586`, `i686`, `i686-linux-gnu` |
+| `riscv64` | `riscv64-unknown-linux-gnu` |
+| `loong64` | `loongarch64`, `loongarch64-linux-gnu` |
+| `ppc64le` | `powerpc64le`, `powerpc64le-linux-gnu` |
+
+A triple can also name the operating system. The object format follows it:
+
+| Operating system | Triples accepted | Object format |
+|---|---|---|
+| Linux (the default for a bare architecture name) | `aarch64-linux-gnu`, `x86_64-pc-linux-gnu`, `i686-linux-gnu`, ... (the environment may be `gnu`, `musl` or absent) | ELF |
+| macOS | `arm64-apple-darwin`, `x86_64-apple-darwin`, with an optional version (`arm64-apple-darwin23`) | Mach-O |
+| Windows | `x86_64-pc-windows-msvc`, `aarch64-pc-windows-msvc` (and the `windows`, `windows-msvc` and `unknown-windows-msvc` spellings) | COFF |
+
+Darwin and Windows are available for arm64 and amd64 only. A bare architecture name always means Linux. Anything else is rejected before compiling:
+
+```text
+$ nyancc -target x86_64-unknown-freebsd -c t.c
+nyancc: error: unsupported target operating system "freebsd" in "x86_64-unknown-freebsd"
+$ nyancc -target i686-pc-windows-msvc -c t.c
+nyancc: error: unsupported Windows target "i686-pc-windows-msvc"
+```
+
+`-dumpmachine` prints the triple of the target (the host's when there is no `-target`). Without `-target`, the host architecture and operating system are used. `-m64` is accepted and ignored (it is what NyanCC generates for the 64-bit targets), and `-m32` is rejected: use `-target 386`. The x86 feature options (`-msse4.2`, `-mavx2` and the others in the [CLI reference](../reference/cli.mdx#target-and-code-generation)) apply to amd64 targets only.
+
+`-target` is not allowed when the program runs in process (it would produce code you cannot run), so combine it with `-c`, `-o`, `-E`, `-fsyntax-only` or an `-emit-*` mode:
+
+```text
+$ nyancc -target arm64 hello.c
+nyancc: error: -target requires an emission option
+```
+
+## What each target supports
+
+| Target | `-E` | `-c` object | `-o` executable | `-emit-go-asm`, `-emit-syso` |
+|---|---|---|---|---|
+| Linux arm64 | yes | yes | yes | yes |
+| Linux amd64 | yes | yes | yes | yes |
+| Linux 386 | yes | yes (hosted and freestanding) | yes | yes |
+| macOS arm64, amd64 | yes | yes (Mach-O) | yes | no |
+| Windows arm64, amd64 | yes | yes (COFF) | yes | no |
+| Linux riscv64 | yes | no | no | no |
+| Linux loong64 | yes | no | no | no |
+| Linux ppc64le | yes | no | no | no |
+
+The in-process run is for the host only; see [Running programs](./running-programs.mdx). Go assembly, `.syso` and the Go ABI exist only for Linux targets.
+
+`-fsyntax-only` compiles the whole unit, so it needs object output and fails the same way as `-c` on riscv64, loong64 and ppc64le. For those three targets the front end works (preprocessing, parsing and type checking use the right data model and predefined macros) and `-emit-raw` writes machine code for a leaf function, but there is no object writer:
+
+```text
+nyancc: a.c: ELF object output is unsupported on riscv64
+```
+
+An unknown architecture fails later, in the backend:
+
+```text
+nyancc: a.c: unknown emission architecture "sparc": nyanjit: unsupported
+```
+
+See the [NyanJIT platform reference](/nyanjit/reference/platforms) for how complete each backend is, and [Platforms and limitations](../reference/platforms.mdx) for the macOS and Windows targets.
+
+## macOS and Windows targets
+
+```sh
+nyancc -target arm64-apple-darwin -c hello.c -o hello.o
+nyancc -target x86_64-apple-darwin -o hello hello.c
+nyancc -target x86_64-pc-windows-msvc -c example.c -o example.obj
+nyancc -target aarch64-pc-windows-msvc -o example.exe example.c
+```
+
+Writing an object works on any host. Linking runs Clang with `-target <triple>`: pass `-sysroot DIR` to give it a macOS SDK (`-isysroot`) or a Windows SDK and CRT (`--sysroot=`), and `-cc` to choose another driver. On macOS the in-process run links a temporary dynamic library, loads it in the process and calls `main`, which needs Clang.
+
+With `-ffreestanding -nostdlib`, a Windows executable is linked by `lld-link` directly, with the console entry `main`: define `int main(void)` and provide the external functions yourself.
+
+The details of each platform's data model and its limits are in [Platforms and limitations](../reference/platforms.mdx).
+
+## Linking for another architecture
+
+Writing an object needs nothing but NyanCC. **Linking** needs a driver that can produce executables for the target. For Linux targets NyanCC picks one when you do not (macOS and Windows targets use `clang`, see above):
+
+| Target relative to the host | Default driver |
+|---|---|
+| the host architecture | `cc` |
+| amd64 on a non-amd64 host | `x86_64-linux-gnu-gcc` |
+| arm64 on a non-arm64 host | `aarch64-linux-gnu-gcc` |
+| 386 on an amd64 host | `cc`, run with `-m32 -no-pie` |
+| 386 on any other host | `x86_64-linux-gnu-gcc`, run with `-m32 -no-pie` |
+
+Install the cross toolchain from your distribution (`gcc-x86-64-linux-gnu`, `gcc-aarch64-linux-gnu` on Debian and Ubuntu), or name the driver yourself with `-cc` and point it at a sysroot with `-sysroot`:
+
+```sh
+$ nyancc -target amd64 -cc x86_64-linux-gnu-gcc -o app app.c
+$ nyancc -target arm64 -cc aarch64-linux-gnu-gcc -sysroot /opt/aarch64-sysroot -o app app.c
+```
+
+Without a cross driver on the path the link fails with a message like:
+
+```text
+nyancc: link "app" with x86_64-linux-gnu-gcc: exec: "x86_64-linux-gnu-gcc": executable file not found in $PATH
+```
+
+You can always stop at `-c` and link with your own build system. A freestanding program (`-ffreestanding -nostdlib`) still needs a driver, but only as a linker front end, since no C library is involved. Run foreign executables with `qemu-x86_64` or similar if the host has no `binfmt` support.
+
+## Headers when cross-compiling
+
+NyanCC's bundled headers follow the *target*: type sizes, `<limits.h>` and `<stdint.h>` values, and the predefined macros all come from the target's data model, never the host's.
+
+```sh
+$ echo '__SIZEOF_POINTER__ __SIZEOF_LONG_DOUBLE__ __i386__ __x86_64__' | nyancc -E -target 386 -
+4 12 1 __x86_64__
+$ echo '__SIZEOF_POINTER__ __SIZEOF_LONG_DOUBLE__ __i386__ __x86_64__' | nyancc -E -target amd64 -
+8 16 __i386__ 1
+```
+
+If you use glibc's headers (see [Headers and libc](./headers-and-libc.mdx)), glibc's `bits/` headers are architecture-specific: point `-isystem` at the target's own include directory (on Debian-style multiarch systems `/usr/include/x86_64-linux-gnu` for amd64 and `/usr/include/aarch64-linux-gnu` for arm64), and never at another architecture's directory.
+
+### Plain `char`
+
+Plain `char` has the signedness the platform ABI gives it: on Linux, unsigned on arm64, riscv64 and ppc64le and signed on amd64, 386 and loong64; signed on macOS and Windows. `__CHAR_UNSIGNED__`, `CHAR_MIN` and every `char` conversion follow the target. `-fsigned-char` and `-funsigned-char` override it for the sources of the command; the last one wins.
+
+## 386 (32-bit x86)
+
+386 generates ILP32 code: `int`, `long` and pointers are 32 bits, `long long` and `double` take two words, and `long double` is the 12-byte x87 type. It follows the System V i386 ABI that `gcc -m32` uses on Linux, so objects link with gcc's.
+
+What works, verified with `-c`:
+
+- hosted and freestanding translation (`-ffreestanding`);
+- `long double`, complex numbers, `_Thread_local`, `<stdatomic.h>`, VLAs, `alloca`;
+- the floating-point environment pragmas (`FENV_ACCESS` and the rounding pragmas);
+- `setjmp`/`longjmp`, the context functions, `try`, cleanups, `defer` and `-funwind-longjmp`;
+- `-emit-go-asm`, `-emit-go-decl`, `-emit-go-layout` and `-emit-syso` for a `GOARCH=386` Go program (`-emit-syso` needs `-sysroot` pointing at an i386 glibc and libgcc sysroot).
+
+Not supported:
+
+- the in-process run (a 64-bit `nyancc` cannot run 32-bit code);
+- a few Go-output cases, such as `[[nyancc::go_abi]]` functions with records in externally visible signatures.
+
+Restrictions are reported with an error that starts with `not yet supported on 386:`. The remaining differences from `gcc -m32` (code is not position independent, floating-point arithmetic uses SSE2 so `FLT_EVAL_METHOD` is 0, `max_align_t`) are in [Implementation-defined behaviour](../reference/implementation-defined.mdx).
+
+### Linking 386 executables
+
+386 objects are not position independent, so link with `-no-pie` (NyanCC adds `-m32 -no-pie` itself). Two kinds of executable are supported:
+
+- **Freestanding.** `-ffreestanding -nostdlib -target 386 -o prog prog.c` with a `_start` function, linked with `cc -m32 -no-pie -static -nostdlib`. On a host that cannot run `cc -m32`, supply a driver with `-cc`.
+- **Hosted, against glibc's i386 libc.** The driver must be a `gcc -m32` (on Debian and Ubuntu amd64 hosts, install `gcc-multilib` and `libc6-dev-i386`). NyanCC bundles only the ISO C headers; for POSIX headers such as `<unistd.h>` add glibc's i386 headers with `-isystem`.
+
+```sh
+$ nyancc -target 386 -ffreestanding -nostdlib -o prog32 prog.c
+$ ./prog32          # or: qemu-i386 ./prog32
+```
+
+## Everything together
+
+A typical cross build of a two-file program for amd64, with an explicit toolchain:
+
+```sh
+nyancc -c -target amd64 -O2 -Iinclude -MD main.c util.c
+x86_64-linux-gnu-gcc main.o util.o -o app -lm
+```
+
+`-O2` is ignored but harmless; it lets one set of flags serve both NyanCC and gcc.

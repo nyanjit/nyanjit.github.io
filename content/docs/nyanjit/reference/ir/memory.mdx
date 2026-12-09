@@ -1,0 +1,149 @@
+---
+title: Memory
+description: Loads, stores, atomics, prefetch and function-lifetime stack areas.
+---
+
+## Addresses
+
+An address is a scalar value of 32 or 64 bits (`A`) that holds a valid address for the target, or a native-width value (see [Native values](./types.mdx#native-values)). On a 64-bit target, a 32-bit address is zero-extended.
+
+## Byte order
+
+- `ByteOrderNative` uses the target's order. All six targets are little-endian.
+- `ByteOrderLittleEndian` and `ByteOrderBigEndian` fix the order explicitly. Big-endian is valid at every width. A big-endian `OpLoad64` or `OpStore64` is a little-endian access with its bytes reversed (`ldbrx`/`stdbrx` on ppc64le, `revb.d` on loong64).
+
+## Ordering and validity
+
+Memory operations are ordered (see [Effects and validation](./effects-and-validation.mdx#ordered-instructions)). The program must supply valid addresses, and keep Go-owned memory alive for the whole access. Stores emit no write barrier, so they must not store Go pointers. [`OpStorePointer`](./runtime-operations.mdx#pointer-stores) stores one with the barrier.
+
+## Loads and stores
+
+| Opcode | Operands | Semantics |
+|---|---|---|
+| `OpLoad8` | `A`; `Bits` of 8 or 64 | Loads a byte, zero-extended to `w`. |
+| `OpLoad16`, `OpLoad32` | `A`; `Bits` = 16 or 32; `Aligned`; `ByteOrder` | Loads a zero-extended value of the access width. |
+| `OpLoad64` | `A`; `Bits` = 64; `ByteOrder` | Loads 64 bits. |
+| `OpStore8` | `A`, `B` any scalar | Stores the low byte of `B`. |
+| `OpStore16`, `OpStore32` | `A`; `B` of the access width or 64 bits; `Aligned`; `ByteOrder` | Stores the low 16 or 32 bits of `B`. |
+| `OpStore64` | `A`, `B` of 64 bits; `ByteOrder` | Stores 64 bits. |
+| `OpPrefetch` | `A`; `Imm` = `PrefetchRead` (0) or `PrefetchWrite` (1); `Bits` = 0 | Hints that `A` will soon be read or written. It defines no value, never faults, even for an invalid address, and has no architectural effect. |
+
+Stores produce no value.
+
+### Alignment
+
+- `Aligned` promises natural alignment for a 16- or 32-bit access. Without it, any byte alignment is permitted. Lowering can expand an access into byte operations when the target cannot use a suitable native access.
+- `OpLoad64`/`OpStore64` addresses should be 8-byte aligned. Behavior on misaligned 64-bit accesses is target-dependent.
+
+## Atomics
+
+Atomic operations access `Bits` (8, 16, 32 or 64) bits at address `A` with the `MemoryOrder` in `Imm`. Loads, read-modify-writes and compare-and-swap return the old value, zero-extended at width `Bits`.
+
+| Opcode | Operands | Semantics |
+|---|---|---|
+| `OpAtomicLoad` | `A`; `Bits` | Returns the value at `A`. |
+| `OpAtomicStore` | `A`; `B` of width `Bits` | Stores `B`. It produces no value. |
+| `OpAtomicAdd`, `OpAtomicAnd`, `OpAtomicOr`, `OpAtomicXor` | `A`; `B` of width `Bits` | Replaces the value at `A` with the value op `B` (modulo 2^Bits) and returns the old value. |
+| `OpAtomicSwap` | `A`; `B` of width `Bits` | Stores `B` and returns the old value. |
+| `OpAtomicCompareSwap` | `A`; `B`, `C` of width `Bits` | Stores `C` if the value at `A` equals `B`, and returns the old value in either case: the store happened exactly when the result equals `B`. |
+| `OpFence` | `Imm` only; `Bits` and `Type` zero | Orders memory by `Imm` without accessing it. It produces no value. |
+
+- **Ordering.** `MemoryOrderSequential` (0) is the only `MemoryOrder`: all atomic operations and fences of all threads have one total order consistent with each thread's program order. An atomic load acquires and an atomic store releases, as Go's `sync/atomic` does: plain loads and stores before a release are visible to a thread whose atomic load reads that store. Other values of `Imm` are invalid.
+- **Alignment.** Atomic operations require natural alignment. A misaligned atomic address is invalid. Depending on the target it may raise `SIGBUS` (arm64, riscv64, ppc64le, loong64) or be non-atomic (x86 split locks, which also fault under Linux `split_lock_detect=fatal`, and 386 64-bit accesses). Validation rejects `Aligned`, which atomics never need, and every byte order but native.
+- **Width.** 128-bit atomics are not available.
+- **Races.** A plain access that races with another access to the same bytes gives an unspecified value, byte by byte. It never faults on that account.
+- **Lowering.** Every target encodes every width, with no software fallback. Each atomic is one target expansion, so a load-reserved/store-conditional loop never contains a spill. Selection returns `ErrBackendLimit` for a form a target's `Policy.CanAtomic` rejects. On arm64, both tiers use LSE forms when the CPU profile has `lse` (see [CPU profiles](../cpu-profiles.mdx#arm64-lse-atomics)).
+
+<Callout type="warn" title="Atomic addresses from user input">
+  A front end that lets end-user input choose atomic addresses must derive them from aligned views or mask them. See [Safety and trust model](../safety.mdx).
+</Callout>
+
+## Hints
+
+| Opcode | Operands | Semantics |
+|---|---|---|
+| `OpHint` | `Imm` = `HintSpinPause` (1) or `HintNop` (2); `Bits` and `Type` zero | Emits the target's instruction for the hint. It produces no value and reads and writes no register, flag or memory the program can observe. |
+
+- `HintSpinPause` marks one poll of a spin-wait loop. Each target emits its spin-loop hint (see [Spin hints](../../builder/memory-and-data.mdx#spin-hints)). The hint may delay the thread for a short, unspecified time and release shared core resources to sibling hardware threads, or it may do nothing. It orders no memory, so the loop must still read the polled word with an atomic load or order it with a fence.
+- `HintNop` is the target's canonical no-operation instruction.
+- A hint is ordered. It is never removed, runs once each time control reaches it, and keeps its place among the other ordered instructions. Pure instructions may be evaluated on either side of it. It is not a call: it clobbers no register and expires no `Data` view.
+- Other values of `Imm` are invalid.
+
+## Faulting accesses
+
+A faulting access is a load or store whose fault the program handles itself: when it faults, the program's own signal handler resumes the function at a handler block instead of letting the fault kill the process. The access ends its segment with a `TermAccess` (see [Terminators](./control-flow.mdx#terminators)). Its `To` edge is taken when the access completes, and its `Other` edge, the fault edge, is taken when it faults. Lowering records where each access lies and where its fault edge starts in the unit's fault table (`compile.Unit.FaultTable`). NyanJIT installs no signal handler. See [Faulting accesses](../../advanced/faulting-accesses.mdx) for the table and the handler's contract.
+
+| Opcode | Operands | Result | Semantics |
+|---|---|---|---|
+| `OpFaultAddress` | none | scalar of native width | The native word that the signal handler placed in the fault table's `AddressRegister`: by contract the fault address, `si_addr`. |
+
+- **The access.** The last instruction of a `TermAccess` segment is `OpLoad8`, `OpLoad16`, `OpLoad32`, `OpLoad64`, `OpStore8`, `OpStore16`, `OpStore32`, `OpStore64`, `OpVLoad` or `OpVStore`, with any byte order and alignment its opcode accepts. Atomics and `OpStorePointer` cannot end one. The Builders spell it `OnFault(handler)` right after the access, and `ProgramBuilder.Access(from, next, nextArgs, onFault, faultArgs)` ends a block with one.
+- **The fault edge leaves before the access.** On the fault edge the access's value does not exist, so `OtherArgs` cannot pass it. Only `To`'s block and the blocks it dominates may use the value. Several accesses may share a handler.
+- **What the handler sees.** Every value live into the handler block and every Var has its value at the access. A faulting load wrote nothing the program can see. A faulting store wrote nothing when the access lies in one page. A store that crosses into an inaccessible page, a vector store, and a store a target splits (an unaligned 16- or 32-bit store on riscv64 without `Aligned`, a 64-bit store on 386) may have written any of its bytes that lie in accessible memory.
+- **`OpFaultAddress`** must be the first instruction of its block after any `OpLabelParam`, in a block that only fault edges enter. Its width is native, and lowering requires the target's pointer width (`ErrBackendLimit` otherwise), as for frame values.
+- **Ordering.** The access is an ordered instruction. Nothing after it in program order executes before it faults, and lowering never moves, merges or drops it, even when its value is unused.
+- **Support.** The baseline engine lowers faulting accesses on every target, at both tiers, in every context but `ContextGoManaged`, hardened or not. A Go-managed function returns an error wrapping `ErrUnsupported`, and so does an access that lowering would split into several instructions (a vector access without native vectors, in a `TierBaseline` Stream, or in the allocation-check build). A program with one never takes the SSA pipeline, and `compile.Emitter` refuses it. No access lies in an async-safe range, which only `ContextGoManaged` functions have.
+
+## Stack areas
+
+`Program.StackAreas` lists fixed-size storage that lives for one invocation of the function. A `Segment` declares its own areas in `Segment.StackAreas`, and their indices continue those of earlier segments.
+
+| Opcode | Operands | Semantics |
+|---|---|---|
+| `OpStackAddress` | `Imm` = area index; `Bits` = 32 or 64, the target's pointer width | The address of `StackAreas[Imm]`. Pure: lowering may compute it again, but in a `ContextGoManaged` function never across a call. |
+
+### Layout and lifetime
+
+- `StackArea{Bytes, Align}`: `Bytes` is 1 to 65,536 and `Align` is a power of two from 1 to 65,536. The areas of a function total at most 65,536 bytes.
+- Each area is one instance per call, laid out statically. An address taken in a loop is the same on every iteration, and the area keeps its contents until the function returns.
+- Every area is zeroed when the function is entered, before any instruction runs, so a program never reads earlier frames' data.
+- With `abi.StackPlatform` the areas live in the frame. With `abi.StackNoUse` they live in the workspace that `Code.Call` supplies (`Report.WorkspaceBytes`). Either way their words count as spill words, and in the frame as frame bytes (see [Backend limits](./limits.mdx)).
+- An address may be passed to a C callee that does not keep it, or returned, except from a `ContextGoManaged` function. It dangles once the function returns. Stores emit no write barrier, so an area must not hold Go pointers. `nyanjit.StackData[T]` accepts only pointer-free `T` and exposes an area as a `Data` view with a bounds-checked `Index`.
+- Lowering checks the target rules: `Bits` must be the pointer width, and `Align` at most 2,048 (the alignment a goroutine stack move keeps), otherwise `ErrBackendLimit`. Slots are 8-byte aligned (4 on 386, whose frames are 4-byte aligned). An area aligned above that takes the slots its alignment's slack needs, up to `Align` minus the slot alignment more bytes, and `OpStackAddress` rounds its address up at run time. A stack move shifts the frame by a multiple of 2,048, so the address computed again after a move points at the same bytes.
+
+### Pointer stores
+
+In every context, an `OpStorePointer` whose address or value is derived from a stack address (see [Provenance](#provenance)) makes the function invalid (`ErrInvalidFunction`). Areas hold no Go pointers and the collector never scans them.
+
+### Go-managed functions
+
+A `ContextGoManaged` function, with calls or without, never returns a stack-derived value, not even through `ResultParts`. It would dangle once the function returns, and the Go caller could take it for a pointer. Lowering (both tiers) returns `ErrUnsupported`.
+
+A call can move the goroutine stack. The areas' contents move with the frame, but the frame has no pointer map, so an address it kept across the call, in a register, a spill, a home or memory, would still point into the old stack. In a `ContextGoManaged` function with areas and an `OpCallC`, `OpCallGo` or `OpSyscall`, lowering (both tiers) checks the provenance of every value and returns `ErrUnsupported` unless both of these hold.
+
+- No stack-derived value is live across a call, on any path of the control-flow graph (a loop's back edge included). The function computes `OpStackAddress` again after the call instead.
+- A stack-derived value is used only as one of the following:
+  - the address of a load, store, vector access, atomic or prefetch;
+  - an operand of an arithmetic operation, `OpSelect`, `OpCompare` or a branch predicate;
+  - a switch selector;
+  - a label argument;
+  - an argument (`Args[1:]`) of `OpCallC` at the pointer width.
+
+  Storing it as a value, setting it in a Var (or using it as an initial value or a scope capture), exporting it from a scope, passing it to `OpCallGo` or to a system call, using it as an `OpCallC` target, and passing a narrower value derived from it to `OpCallC` are rejected.
+
+Go-managed functions without calls, and other contexts, keep the rules above, apart from the return rule and the pointer-store rule.
+
+### Provenance
+
+Provenance has three states.
+
+- A value is **stack** if it is one of:
+  - an `OpStackAddress`;
+  - a stack value plus or minus a clean one (`OpAdd`, `OpSub`, or `OpAddScaled` with a clean or scale-1 index);
+  - a truncating `OpCastUnsigned` of one;
+  - a stack value masked (`OpAnd`) by a constant that clears only bits below 2,048 and keeps every bit from 2,048 up (an address rounded down to an alignment of at most 2,048, such as `address & ^63`: a move adds a multiple d of 2,048, and `(a + d) & m = (a & m) + d`);
+  - an `OpSelect` or label parameter all of whose inputs are stack.
+- A value is **maybe** if a `Select` or label parameter mixes stack and other values, or any other operation (a widening cast, a product, a shift, a clean value minus a stack one) has a stack or maybe operand.
+- Everything else is **clean**. Results of loads, atomics, calls and comparisons are clean. So is a stack value masked (`OpAnd`) by a constant with no bit at or above 16, such as an alignment test `address & 15`: a goroutine stack moves by a multiple of its size, at least 2 KiB, so those low bits never change. The difference of two stack values is clean too: an offset between two addresses of the frame, which may live across calls and index an area afterwards.
+
+Every other mix, such as a stack address minus a heap address or a maybe value minus a stack one, stays tainted.
+
+### C calls with stack-derived arguments
+
+The C callee never sees the goroutine stack, which a Go callback could move under it. Such a call (both tiers, on every target with Go-managed calls) copies the function's stack areas into a buffer and passes each *stack* argument translated into the buffer. Each *maybe* argument is translated if it lies within the areas (from the first area's start to the last one's end, inclusive) and passed as it is otherwise, so that a `Select` that picked a heap pointer passes it unchanged. Clean arguments pass as they are. The buffer keeps every address's offset modulo the areas' largest `Align`, and at least 16, so an aligned area stays aligned, and so does an address the program rounds up to 16 at run time. When the callee returns, the buffer is copied back over the areas, wherever the stack has moved meanwhile. The consequences:
+
+- The address a C callee receives is valid only for the duration of that call. An object whose address a callee keeps across calls must live in heap or C memory.
+- The callee reads the areas' contents as they were at the call, and its writes through the address reach the function's areas only when the call returns. Until then the frame keeps the contents of the call. A Go callback sees the callee's writes only through the address the callee hands it, which is the copy, and an address kept from an earlier call points into a recycled buffer, not into the areas.
+- Each such call copies the areas twice, at a cost in proportion to their size, and needs a call record in the frame (three 8-byte words plus one per argument), which counts toward the managed-frame limit. A call whose arguments are all clean takes the plain gateway at no extra cost. A hardened function (`compile.Func.Harden`) takes a fresh buffer for every call. The others reuse pooled buffers, which are cleared when they return to the pool.
+
+For per-target instruction sequences of `OpStackAddress`, see [Platforms](../platforms.mdx#stack-areas).

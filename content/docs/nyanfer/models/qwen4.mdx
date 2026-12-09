@@ -1,0 +1,57 @@
+---
+title: Qwen4-35B-A3B NVFP4
+description: Run the Qwen4 NVFP4 hybrid mixture-of-experts decoder on the CPU or on a CUDA GPU, including the opt-in CUDA tuning variables.
+---
+
+Qwen4-35B-A3B is a hybrid mixture-of-experts decoder that mixes full-attention layers with gated DeltaNet recurrent layers. Nyanfer runs the NVFP4-quantized checkpoint, with routed experts stored in 4-bit NVFP4 and the remaining projections in BF16.
+
+## Checkpoint
+
+Nyanfer reads the RadixArk NVFP4 checkpoint of Qwen4-35B-A3B in its indexed safetensors layout, together with the original `tiktoken.model`. Keep the files as published in one directory.
+
+## Run
+
+```sh
+export QWEN4_NVFP4_DIR=/path/to/qwen4-nvfp4
+# CPU, from raw token IDs
+./nyanfer -model "$QWEN4_NVFP4_DIR" -prompt 248045,8678,198 -generate 2
+```
+
+On CUDA:
+
+```sh
+export LD_LIBRARY_PATH="/usr/local/cuda/lib64:${LD_LIBRARY_PATH}"
+go run -tags cuda ./cmd/nyanfer -cuda -model "$QWEN4_NVFP4_DIR" -text 'What is 2 + 2?' -generate 8
+```
+
+`-text` encodes one user message with reasoning off. `-prompt` accepts comma-separated IDs and prints one generated ID per line. Generated text or IDs go to standard output. Each step also writes a timing line to standard error with the position, input length, token, logit and elapsed time. Generation stops at either of the model's end tokens.
+
+## Limits
+
+- One sequence per session.
+- At most 2,048 positions for prompt plus generated tokens.
+- CPU prefill processes one token at a time. CUDA prefill runs up to 192 tokens per layer by default.
+
+## CUDA memory behaviour
+
+By default CUDA loads matrices on demand, so the first request is the slowest and the model needs no up-front GPU preparation. Weights live on CUDA device 0. Each sequence uses about 62.8 MiB for recurrent state plus 2.5 MiB per 64 positions of KV storage across the ten attention layers, with a few more MiB of scratch.
+
+## Opt-in CUDA variables
+
+These environment variables change the CUDA path. They are all off by default and are read when the model opens.
+
+| Variable | Effect | Needs |
+|---|---|---|
+| `QWEN4_PRELOAD=1` | Prepares all routed experts when the model opens and runs one warm-up token, so the first real prompt is faster at the cost of a slower, larger start-up. Useful for long-lived processes, not one-shot CLI runs. | `-cuda` |
+| `QWEN4_NATIVE_NVFP4=1` | Uses tensor-core kernels for the mixture of experts. | `-cuda`, SM120 or SM121 |
+| `QWEN4_NATIVE_BF16=1` | Also uses tensor cores for large BF16 projections. | `QWEN4_NATIVE_NVFP4=1` |
+| `QWEN4_SPLIT_K=1` | Extends tensor cores to the narrow mixer, router, shared-expert and attention key/value projections, rounding their inputs to BF16, and raises the prefill chunk to 512 tokens. | both native variables |
+| `QWEN4_WIDE_PREFILL=1` | Raises the prefill chunk to 1,024 tokens, using more device scratch. The 2,048-position limit stays. | `QWEN4_SPLIT_K=1` |
+| `QWEN4_CHUNK_DELTA=1` | Uses a tensor-core DeltaNet recurrence for prefill batches of at least 80 tokens. | both native variables |
+| `QWEN4_BF16_RESIDUALS=1` | Rounds the residual streams to BF16, which changes logits substantially. | all three of the native and split-K variables |
+
+The tensor-core and rounding options can change generated tokens relative to the default kernels. Treat them as experimental and compare outputs before relying on them. The [verification guide](../guides/verification.mdx) describes the replay tests that exercise them.
+
+## Platform
+
+CPU: Linux or macOS. CUDA: Linux on ARM64 or x86-64 with `-tags cuda`.

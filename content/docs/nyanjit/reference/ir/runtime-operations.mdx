@@ -1,0 +1,127 @@
+---
+title: Checkpoints, frame values and pointer stores
+description: Operations that interact with the call stack and the Go runtime, with the contracts the program must keep.
+---
+
+These operations are lowered by the baseline engine and have target and context restrictions. The task-oriented guides are [Checkpoints](../../advanced/checkpoints.mdx), [Go pointers](../../advanced/go-pointers.mdx) and [Unwinding](../../advanced/unwinding.mdx).
+
+## Checkpoints
+
+A checkpoint is a `setjmp`/`longjmp`-style resume point. `OpCheckpoint` or `OpCheckpointStart` fills a *resume record*, and a later `TermResume` of the record transfers control to it.
+
+| Opcode | Operands | Result | Semantics |
+|---|---|---|---|
+| `OpCheckpoint` | `A` = record address; `B` = key | scalar `w`, the native width | Fills the record and returns 0. After a later `TermResume` of the record, it returns a second time, with the Resume's value. |
+| `OpCheckpointStart` | `Args` = record address, stack top, entry address, key; `Bits` and `Type` zero | none | Fills the record so that a `TermResume` of it calls the C function at the entry address on a fresh stack that starts below the stack top, with the Resume's value as its one argument. |
+
+`TermResume` takes `Args` = record address, value, key. The Builders spell these `Checkpoint(record, key)`, `CheckpointStart(record, stackTop, entry, key)` and `Resume(record, value, key)`, and `ProgramBuilder.Resume(block, record, value, key)`.
+
+**Operands.** Every operand is a scalar of the target's pointer width, and all operands of one operation, and an `OpCheckpoint`'s result, share that width. Validation requires one width: native (see [Native values](./types.mdx#native-values)), which lowering resolves, or a fixed 32 or 64 bits, which lowering checks against the target. A fixed width other than the target's pointer width returns an error wrapping `ErrBackendLimit`, as for frame values. The Builders require native operands, the width of `ParamNative` and `ConstNative` values, so a program they build lowers for every target.
+
+**Returns twice.** `OpCheckpoint` returns 0 when it executes. Each `TermResume` of its record makes it return again, with the Resume's value delivered verbatim: a value of 0 returns 0, unlike C's `longjmp`, which turns 0 into 1. The program tells the two returns apart itself, for example by never resuming with 0.
+
+**The key.** Every checkpoint operation takes a key, and the key is mandatory. It is a per-process secret that the program supplies, and it is never a compile-time constant. Validation rejects a key whose defining instruction is an `OpConst`, a number or a symbol address. Load it from memory at run time instead: a load from a constant address is fine.
+
+A `TermResume` must pass the key the record was filled with, or it traps:
+
+| Architecture | Trap |
+|---|---|
+| arm64 | `BRK` (`SIGTRAP`) |
+| amd64, 386 | `UD2` (`SIGILL`) |
+| riscv64 | `EBREAK` (`SIGTRAP`) |
+| loong64 | `BREAK` (`SIGTRAP`) |
+| ppc64le | `TRAP` (`SIGTRAP`) |
+
+The key keeps a corrupted or forged record from becoming a jump to an arbitrary address.
+
+**The record** is three native words, 24 bytes on the 64-bit targets and 12 on 386, aligned to a word. It may live anywhere the program can write: a stack area, a heap object or global memory. Its contents are NyanJIT's (a scrambled PC, a scrambled stack pointer and a check word) and change between versions. The program must not read or write it except through these operations.
+
+### Where checkpoints are supported
+
+The baseline engine lowers checkpoints on every target, at both tiers, in functions with the C ABI in `ContextForeign` or `ContextExternal` that have a stack (`abi.StackPlatform`), hardened or not. Elsewhere `compile.Lower` and `compile.Stream` return an error wrapping `ErrUnsupported`.
+
+A program with a checkpoint operation never takes the SSA pipeline. At `TierOptimized` the engine lowers it, scalarizing any vector operations, and its errors are final. `compile.Emitter`, which builds on the SSA pipeline, refuses one. The IR interpreter (`instrument/irinterp`) rejects them with its `ErrUnsupported`.
+
+### What a checkpointing function costs
+
+A function with an `OpCheckpoint`:
+
+- saves every callee-saved register of the C convention in its prologue and restores them in its epilogues (on ppc64le also CR2-CR4, V20-V31 and VRSAVE, as glibc's `setjmp` does), since a `TermResume` reaches it without the epilogues of the frames it skips;
+- keeps no Var or constant pinned to a register;
+- has a frame (on arm64 with the AAPCS64 frame record);
+- treats each `OpCheckpoint` as a call that clobbers every register, so the values live across it wait in stack slots, which no other value reuses.
+
+A hardened function has a speculation barrier at each `OpCheckpoint`'s second return.
+
+### The contract the program keeps
+
+A `TermResume` is valid only while:
+
+- the frame of the function that executed the `OpCheckpoint` is live: that function has not returned, and no tail call has replaced its frame;
+- it runs on the thread that filled the record;
+- the transfer crosses no Go frames, no `Code.Call` gateway, no cgo or system-stack transition and no signal frame, unless the program has already left them.
+
+Vars set after an `OpCheckpoint` have unspecified values after it returns a second time. The entry of an `OpCheckpointStart` is a C function of one native-width argument that never returns. Breaking the contract is undefined behavior, as for an invalid address.
+
+### Unwinding
+
+`Unit.FrameTable` (see [Frame tables](../../advanced/frame-tables.mdx)) describes a checkpointing function like any other. Its rows are `Undefined` from the instruction of a `TermResume` that moves the stack pointer to the resumed stack (or that zeroes a frame pointer or link register the frame did not save) through the jump. An `OpCheckpoint`'s second return runs with the frame state of its first.
+
+## Frame values
+
+The frame values read where the running function was called from. Neither takes an operand.
+
+| Opcode | Operands | Result | Semantics |
+|---|---|---|---|
+| `OpReturnAddress` | none | scalar `w`, the native width | The address the function returns to. |
+| `OpFrameAddress` | none | scalar `w`, the native width | The canonical frame address (DWARF's CFA): the stack pointer at the function's call site just before the call instruction. |
+
+The Builders spell these `ReturnAddress()` and `FrameAddress()`. A program appends `ir.Instruction{Op: ir.OpReturnAddress, Bits: ir.NativeWidth}`, or a fixed 64 bits (32 on 386). Validation requires native, 32 or 64 bits, and lowering requires a fixed width equal to the target's pointer width, as for checkpoints. Both are pure and touch no memory: lowering drops an unused one and may compute one again, and every evaluation in one call of the function gives the same value.
+
+### Per-target values
+
+The frame address is the stack pointer at the function's entry on arm64, riscv64, loong64 and ppc64le. On amd64 and 386 it is the entry stack pointer plus one word, because the call pushed the return address, which is the word just below the frame address there.
+
+On the link-register targets, a function that calls saves the link register in its prologue and `OpReturnAddress` reads the saved copy, so the value is right after any call. The saved copy is at:
+
+- `[SP+8]` in the AAPCS64 frame record and at `[SP]` in Go's layout on arm64;
+- the bottom of the frame on riscv64 and loong64;
+- the ELFv2 LR save word of the caller's frame, 16 bytes above the frame address, on ppc64le.
+
+A function without a frame reads the link register itself.
+
+The frame address is the CFA that `Unit.FrameTable` describes (see [Frame tables](../../advanced/frame-tables.mdx)).
+
+### Where frame values are supported
+
+The baseline engine lowers both on every target, at both tiers. As with checkpoints, a program with one never takes the SSA pipeline, and `compile.Emitter` and the IR interpreter refuse them.
+
+- `OpReturnAddress` lowers in every ABI and context. In a function entered through the `Code.Call` gateway it points into the gateway, and in Go-ABI code it is a Go return PC.
+- `OpFrameAddress` lowers where checkpoints do: in functions with the C ABI in `ContextForeign` or `ContextExternal` that have a stack (`abi.StackPlatform`), hardened or not, since a goroutine stack moves. Elsewhere `compile.Lower` and `compile.Stream` return an error wrapping `ErrUnsupported`.
+
+## Pointer stores
+
+| Opcode | Operands | Semantics |
+|---|---|---|
+| `OpStorePointer` | `A` = address, 32 or 64 bits; `B` of 64 bits; `Bits` = 0 or 64, `Type` zero; native byte order | Stores `B`, a Go pointer or nil, at `A` with Go's write barrier. It defines no value. |
+
+`OpStorePointer` stores a Go pointer into Go heap memory as compiled Go code does. When the runtime's flag `runtime.writeBarrier` is set, while the garbage collector marks, it reserves two slots of the write-barrier buffer with `runtime.gcWriteBarrier2`, writes `B` to the first and the old value at `A` (loaded after the call) to the second, and then stores `B`. Ordinary stores (see [Memory](./memory.mdx)) emit no barrier. The Builders spell it `StorePointer(address, value)`.
+
+- **Operands.** `A` must be 8-byte aligned and writable. `B` is nil or a pointer to a live Go object, as Go's own stores require. The old value at `A` is read, so it must be nil or such a pointer too. A Go interface is two pointer words, both stored with `OpStorePointer` (types built with `reflect` live in the GC heap). A string or slice barriers only its data pointer.
+- **Code.** The fast path materializes the flag's address (a symbol the Template links, or with the SSA pipeline the address itself in native code), loads its first 32-bit word, branches on it and stores. The slow path, out of line after the function's epilogue, saves every register the barrier call may clobber that holds a value (on arm64 X25, X27 and the FP and SIMD registers; on amd64 the XMM registers), calls `gcWriteBarrier2`, fills the two slots, restores the registers and jumps back to the store. No GC safe point lies between the flag's load and the store.
+- **Frame.** A function with `OpStorePointer` has a frame. In `ContextNative`, which has no stack check, its stack use is limited to 464 bytes on arm64 and 576 on amd64 (see [Backend limits](./limits.mdx)), while a `ContextGoManaged` function's split prologue leaves Go's nosplit allowance below its frame for the barrier.
+
+### Where pointer stores are supported
+
+Validation accepts `OpStorePointer` everywhere. Lowering exists only when all of these hold:
+
+- the build has the `nyanjit_go_write_barrier` tag and does not have `nyanjit_no_goregister`;
+- the host is linux/amd64 or linux/arm64, and the target is amd64 or arm64;
+- the Go release is one whose barrier protocol NyanJIT has verified (Go 1.26 or 1.27);
+- the function has the Go ABI, in `ContextNative` or `ContextGoManaged`, with `abi.StackPlatform`.
+
+Both the baseline engine and the SSA pipeline lower it, so it follows the usual tier rules, and `compile.Emitter` fragments may contain it. Elsewhere `compile.Lower`, `compile.Stream` and `compile.Emitter` return an error wrapping `ErrUnsupported`. The IR interpreter performs it as a Go pointer store.
+
+<Callout type="warn" title="Experimental">
+  Write-barrier stores are gated behind a build tag and verified for Go 1.26 and 1.27 only.
+</Callout>

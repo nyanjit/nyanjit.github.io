@@ -1,0 +1,51 @@
+---
+title: SmolLM2-135M
+description: Run the SmolLM2-135M base model from token IDs, with a paged KV cache that shares prefixes between prompts.
+---
+
+SmolLM2-135M is the smallest model Nyanfer runs and the reference for the paged KV cache. It is a Llama-architecture decoder with 30 blocks, 9 query heads and 3 key/value heads.
+
+## Checkpoint
+
+| File | Notes |
+|---|---|
+| `config.json` | Must match SmolLM2-135M exactly: tied embeddings, SiLU, RoPE theta 100000, 8,192 positions and no RoPE scaling. |
+| `model.safetensors` | One unsharded BF16 file. |
+
+Nyanfer has no tokenizer for SmolLM2. Encode your prompt elsewhere and pass the IDs.
+
+## Run
+
+```sh
+export NYANFER_MODEL=/path/to/SmolLM2-135M
+./nyanfer -prompt 0,1,42,1234 -generate 6
+```
+
+Each step prints `token=<id> logit=<value>`. `-generate` defaults to six tokens. Generation always runs for the requested count and does not stop at an end-of-sequence token. Prompt plus generated tokens fed back must fit in 8,192 positions, and token IDs must be below the vocabulary size.
+
+`-text` is rejected: `SmolLM2 requires token IDs via -prompt`.
+
+## Several prompts in one process
+
+Repeat `-prompt` to run several requests against one loaded model. They run one after another and share cached prefix blocks. Each request then prints a line with the prompt length, the number of cached tokens and the number of KV blocks in use:
+
+```text
+prompt=65 cached_tokens=64 kv_blocks=...
+```
+
+`-kv-blocks` and `-prefix-cache-blocks` tune the cache. See [KV cache and prefix reuse](../guides/kv-cache.mdx).
+
+## Layer-zero probes
+
+Two debugging modes run only the first decoder block:
+
+```sh
+./nyanfer -token 42
+./nyanfer -prefix 0 -token 42
+```
+
+`-token` prints the layer-zero query projection for one token, with its error against a reference computation. `-token` with `-prefix` runs attention over the two-token sequence and prints the attention output at each position. They are mainly used by the [verification tests](../guides/verification.mdx).
+
+## Performance notes
+
+On Linux ARM64 and on x86-64 with AVX-512F, build with cgo for the fast batched prefill path. Single-token decode and unsupported configurations use strict arithmetic. In the paired SmolLM2 integration test, set `NYANFER_PROFILE=1` to also measure the CPU prefill components.

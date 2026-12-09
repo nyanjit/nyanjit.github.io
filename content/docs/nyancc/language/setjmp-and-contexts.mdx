@@ -1,0 +1,181 @@
+---
+title: setjmp and contexts
+description: How NyanCC implements setjmp, longjmp and the getcontext family as compiler built-ins, the extra checks they make, and their limits.
+---
+
+NyanCC does not use the C library's `setjmp` or `getcontext`. It implements `setjmp`, `_setjmp`, `sigsetjmp`, `longjmp`, `_longjmp`, `siglongjmp`, `getcontext`, `setcontext`, `makecontext` and `swapcontext` itself, on top of NyanJIT's [checkpoint operations](/nyanjit/advanced/checkpoints), in every output mode: the JIT, `-c` and `-emit-object` objects, `-o` executables (hosted and `-ffreestanding -nostdlib`) and the C-ABI bodies run by Go assembly. Nothing is imported from libc for them.
+
+Because NyanCC owns the implementation, it can make guarantees the C library cannot: a stale buffer is detected, a jump over [clean-up scopes](./cleanup-and-unwinding.mdx) is detected, and a local keeps its last value. For new code, prefer [`try` and `raise`](./cleanup-and-unwinding.mdx#try-catch-and-raise).
+
+## setjmp and longjmp
+
+`setjmp`, `_setjmp` and `sigsetjmp` are macros over compiler built-ins, because they must save the caller's frame. `longjmp`, `_longjmp` and `siglongjmp` are ordinary functions, so their address can be taken.
+
+```c title="sj.c"
+#include <setjmp.h>
+#include <stdio.h>
+
+static jmp_buf jb;
+
+int main(void) {
+    int count = 0;
+    int r = setjmp(jb);
+    count++;                       // keeps its last value: no volatile needed
+    if (r == 0)
+        longjmp(jb, 5);
+    printf("r=%d count=%d\n", r, count);
+}
+```
+
+```text
+r=5 count=2
+```
+
+### Where setjmp may appear
+
+N3220 7.13.1.1p4 lists the only places a `setjmp` call may appear. NyanCC allows three more forms, in which nothing is pending across the second return:
+
+| Form | Example |
+|---|---|
+| The whole initializer of a declaration of an integer object (any integer type including `_Bool`, enumerations and `const`/`volatile`; not floating, pointer, atomic or bit-precise types, not an array, and not in the first clause of a `for`) | `int r = setjmp(jb);` |
+| The whole right operand of a simple assignment to a plain variable of such a type (a local, file-scope or static object; not an element, member, bit-field or dereference) that is a whole expression statement | `r = setjmp(jb);` |
+| A cast to `void` as a whole expression statement | `(void)setjmp(jb);` |
+
+The value is converted to the object's type as in any initialization. Every other form, including `1 + setjmp(jb)`, a call argument, a subscript, a conditional operand, and chained or compound assignment, is rejected:
+
+```text
+nyancc: sj.c:10:5: setjmp invocation in an invalid context
+```
+
+`getcontext` and `swapcontext` follow the same rules, and also allow the operand of a comparison in a condition.
+
+### Values of locals
+
+N3220 makes the value of a non-volatile automatic object changed between `setjmp` and `longjmp` indeterminate. NyanCC defines it: the object has the value it had when the jump happened. This holds for `setjmp`, `sigsetjmp`, `getcontext`, `swapcontext` and `try`, in every build.
+
+NyanCC keeps in memory only the objects that can change after the call and are read after the second return; the others stay in registers. `-fblunt-setjmp-memory` (or `NYANCC_BLUNT_SETJMP=1` in the environment) puts every local and parameter of the function in memory instead. The observable behaviour is the same; the flag exists as an escape hatch.
+
+A function that calls `setjmp` is never inlined and none of its calls is a tail call. `fenv` state, `errno` and open `FILE` or heap state are not restored by a jump.
+
+### The buffer
+
+`jmp_buf` and `sigjmp_buf` keep glibc's size (200 bytes on amd64, 312 on arm64, 156 on 386) and alignment, but the contents are NyanCC's: a resume record hardened by a per-process random key, a magic word that includes the buffer's address, the creating thread, the saved frame, the saved signal mask, and the unwind chain state at the `setjmp`. A buffer is therefore not interchangeable with a glibc one (see [native libraries](#native-libraries)), and copying a `jmp_buf` byte for byte makes it unusable.
+
+### Signal masks
+
+`setjmp` and `_setjmp` do not save the signal mask. `sigsetjmp(env, nonzero)` does, with the `rt_sigprocmask` system call (no libc), and every `longjmp` flavour restores a mask that was saved. A `longjmp` value of 0 becomes 1.
+
+A jump out of a signal handler is accepted only from `siglongjmp` to a `sigsetjmp` buffer; it also resets the handler depth that the [signal-safety checks](./signal-safety.mdx) keep. `longjmp` and `_longjmp` out of a handler stop the program, or are a compile-time error when the compiler can see the call.
+
+### Fail-stop checks
+
+When a check fails, `longjmp` writes one line to standard error and raises SIGABRT. No stdio and no allocation are involved.
+
+| Message | Cause |
+|---|---|
+| `nyancc: longjmp: jmp_buf not created by nyancc's setjmp` | A zeroed, foreign, overwritten or moved buffer. |
+| `nyancc: longjmp: jmp_buf was filled in by another thread or program` | The buffer belongs to another thread, or to another JIT `Program`. Hosted executables and the shared objects they load do share buffers: a `sigsetjmp` in a module and a `siglongjmp` in the executable, as PostgreSQL does, work. |
+| `nyancc: longjmp: the function that called setjmp has already returned` | The saved frame is not above the current stack position. Best effort: a new frame that happens to overlay the dead one is not noticed. |
+| `nyancc: unwind: longjmp would skip N clean-up scopes: 'g', 'f'` | Records of functions with clean-up, `defer` or `try` scopes would be discarded. See [`-funwind-longjmp`](./cleanup-and-unwinding.mdx#running-clean-ups-on-longjmp). |
+| `nyancc: setjmp: getrandom failed, cannot make the resume key` | The system call that seeds the per-process key failed. |
+
+Records of functions that only have VLAs, and boundary records of callbacks and signal handlers with no scopes, may be discarded by a `longjmp`; VLA heap blocks of skipped frames leak. A corrupted resume record is not caught by these checks; NyanJIT's own check traps (SIGTRAP on arm64, SIGILL on amd64).
+
+Not checked: that the saved frame lies on the current thread's stack, and jumps from a signal handler, from a `makecontext` stack, or across a Go frame or a Go-to-native gateway. Calling NyanCC's `longjmp` from Go code on a goroutine stack, outside the C body that made the buffer, is unsupported.
+
+### Native libraries
+
+A `jmp_buf` filled in by native `setjmp` is not readable by NyanCC's `longjmp`, and the reverse. NyanCC's `longjmp` recognises a foreign buffer by its magic word and stops the program. The other direction depends on the output:
+
+| Output | A native `longjmp` of a NyanCC buffer |
+|---|---|
+| `-o` and `-emit-object` (hosted) | Caught. NyanCC defines, weakly, `longjmp`, `_longjmp`, `siglongjmp` and glibc's fortified `__longjmp_chk` in any object that uses `setjmp` or the unwind chain. They resume a NyanCC buffer under NyanCC's rules and forward a glibc buffer to libc only when no unwind record lies below its target stack pointer; otherwise they stop with `native longjmp would skip N clean-up scopes`. |
+| JIT | Not caught: a native `longjmp` of a NyanCC buffer jumps through garbage and crashes. |
+| Static link | Cannot forward to libc (no `dlsym(RTLD_NEXT)` target); a native buffer stops the program. |
+| Freestanding | There is no libc, so no native buffer or caller exists. |
+
+A native library that keeps its own `jmp_buf` internally is unaffected. A jump from NyanCC code over native frames (a callback of `qsort`, say) works: the native frames are skipped, as with glibc, so make sure they hold nothing that needs releasing.
+
+A program must not declare `__sigsetjmp` or `_setjmp` as functions: it would link to glibc's and get the incompatible buffer.
+
+## Contexts
+
+`<ucontext.h>` provides `getcontext`, `setcontext`, `makecontext` and `swapcontext`, for coroutines and generators. `getcontext` and `swapcontext` are built-ins (they return twice); `setcontext` and `makecontext` are library functions. Taking the address of any of the four, or calling one through a pointer, is a compile-time error.
+
+```c title="generator.c"
+#include <stdio.h>
+#include <stdlib.h>
+#include <ucontext.h>
+
+static ucontext_t main_ctx, gen_ctx;
+static int current;
+
+static void generator(void) {
+    for (int i = 1; i <= 3; i++) {
+        current = i * i;
+        swapcontext(&gen_ctx, &main_ctx);
+    }
+}
+
+int main(void) {
+    enum { STACK = 64 * 1024 };
+    char *stack = malloc(STACK);
+    getcontext(&gen_ctx);
+    gen_ctx.uc_stack.ss_sp = stack;
+    gen_ctx.uc_stack.ss_size = STACK;
+    gen_ctx.uc_link = &main_ctx;
+    makecontext(&gen_ctx, generator, 0);
+    for (int i = 0; i < 3; i++) {
+        swapcontext(&main_ctx, &gen_ctx);
+        printf("%d\n", current);
+    }
+    free(stack);
+}
+```
+
+```text
+1
+4
+9
+```
+
+### Rules
+
+- `ucontext_t` keeps glibc's size and alignment (4560 and 16 on arm64, 968 and 8 on amd64, 364 on 386), with `uc_link`, `uc_stack` and `uc_sigmask` where glibc has them. `uc_mcontext` is NyanCC's. `<ucontext.h>` also defines `stack_t` and `sigset_t`.
+- `makecontext` takes at most 6 `int` arguments (more stops the program). `uc_stack.ss_sp` must not be null, and `ss_size` must be at least `NYANCC_UCONTEXT_STACK_MIN` (8192 bytes: the boundary record, the entry frame and the platform's signal frame). A smaller stack stops the program:
+
+  ```text
+  nyancc: ucontext: makecontext: uc_stack.ss_size is too small (a context needs at least 8192 bytes: the boundary record, the entry and the platform's signal frame)
+  ```
+
+- When the context function returns, the context is finished and `uc_link` is resumed. With no link, the program calls `exit(0)` (hosted) or `exit_group(0)` (freestanding).
+- A `raise` that nothing in a coroutine catches stops the program at the stack bottom, with the message naming `makecontext` as the boundary. Each stack has its own unwind chain.
+- A context made by the C library, a copy of a NyanCC context (the magic includes the address), a context saved on another thread, and a context whose function has returned or that was left without being saved are all refused with a one-line message and SIGABRT.
+- `setcontext` or `swapcontext` to a context saved on the same stack (the `getcontext`-then-`setcontext` loop) is a jump within one stack and gets `longjmp`'s checks, including the clean-up scope check. A `longjmp` to a `jmp_buf` saved in another context stops the program.
+- A stack range is checked exactly only for contexts made by `makecontext`. A context saved on a thread's own stack is checked against the current stack position only.
+- Signals delivered on a coroutine stack are handled on it unless the program uses an alternate signal stack.
+
+### Signal mask and speed
+
+POSIX says each context switch saves and restores the signal mask, which costs a system call each way. `-fucontext-no-sigmask` skips both calls and leaves `uc_sigmask` unspecified. In a measurement of 2,000,000 switches of a generator on arm64, glibc took about 195 ns per switch, NyanCC with the mask about 220 ns, and NyanCC with `-fucontext-no-sigmask` about 35 ns. Use the flag when no code depends on the mask across a switch.
+
+The mask handled is the kernel's: signals 32 and 33, which glibc keeps for itself, are not saved.
+
+## Where it is available
+
+| Feature | Availability |
+|---|---|
+| JIT (both entry ABIs), `-c`, `-emit-object`, `-o` hosted and freestanding | Yes. |
+| 386 targets | Yes, hosted and freestanding, with 32-bit magic and key (so a buffer someone can write has 2^32 guesses, not 2^64). |
+| `-emit-go-asm`, `-emit-syso` | `setjmp` works: a function that calls it cannot be a direct leaf entry, so it gets the C-ABI body run on the system stack. The four context functions are errors, because the Go runtime owns and moves goroutine stacks. |
+| `-abi go -emit-object` entries | `setjmp`, `longjmp` and the context functions are errors: entries must be leaves (`setjmp, longjmp and system calls are unavailable in Go object entries`). |
+| `[[nyancc::go_abi]]` functions | Rejected: a saved stack position cannot be resumed on a stack the Go runtime moves. `try` and clean-ups work there instead. |
+| libc's `setcontext` and `swapcontext` on a NyanCC context | Undefined. Unlike the `longjmp` family, they are not interposed in `-o` executables. |
+
+## Limits
+
+- A `jmp_buf` filled in by one JIT `Program` cannot be used by another `Program` in the same process, including buffers passed between independently compiled programs.
+- A plain `longjmp` over a frame that has a heap-backed VLA or `alloca` block leaks it. Small blocks live in the frame and go with the stack. See [`alloca`](./extensions.mdx#alloca).
+- Large automatic frames are reclaimed with the stack.
+- A jump across native checkpoints or separately compiled programs can leak heap-backed frames. Interleaved alternate stacks are unsupported.
+- A freestanding image has one thread of control, so its thread token is a plain object.

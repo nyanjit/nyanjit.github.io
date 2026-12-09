@@ -1,0 +1,12 @@
+{
+  "title": "Guides",
+  "pages": [
+    "running-programs",
+    "objects-and-executables",
+    "cross-compiling",
+    "headers-and-libc",
+    "preprocessing",
+    "configuration-files",
+    "profile-guided-placement"
+  ]
+}

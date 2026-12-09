@@ -1,0 +1,70 @@
+---
+title: Cancellation and interrupts
+description: Stop work with a context, understand what cancellation can and cannot interrupt, and make a CUDA command-line program survive Ctrl-C.
+---
+
+NyanCL work is cancelled through the `context.Context` you pass in. This page explains what that covers, and how to make a command-line program that loads NVRTC handle Ctrl-C safely.
+
+## What a context cancels
+
+- Use the context from `cl.Open`'s callback for your operations. When the callback returns or panics, the supervisor cancels that context, waits for admitted work and closes your sessions.
+- Cancelling stops a pending launch before it starts. It cannot interrupt native code that is already running, including a GPU kernel, so a call returns after the running launch finishes. Plan for the longest kernel you launch.
+- A failed or cancelled launch publishes nothing. Your output buffers keep their old contents, and the state of prepared programs, graphs and loops is unchanged.
+- Cancelling a wait on an event leaves the work running. The event still reports its result later.
+- Closing a prepared plan, a buffer or a session drains the work that is queued on it first.
+
+## The NVRTC signal-handler problem
+
+NVRTC 13.0 can restore a Go signal handler without the flags that the Go runtime requires. A later Ctrl-C can then crash the process before any cleanup runs. This affects any executable that initializes the CUDA compiler. If you embed NyanCL in your own program and it can receive SIGINT or SIGTERM while using CUDA, opt in to the protection at your executable's entry point.
+
+The `runtime/interrupt` package solves this by running your program in a supervised worker process.
+
+## Use interrupt.Run
+
+On Unix, call `interrupt.Run` at the entry point of your application. Importing the package alone installs nothing:
+
+```go
+package main
+
+import (
+    "context"
+    "errors"
+    "fmt"
+    "os"
+    "os/exec"
+
+    "github.com/nyanjit/nyancl/runtime/interrupt"
+)
+
+func main() {
+    err := interrupt.Run(context.Background(), run)
+    var exit *exec.ExitError
+    switch {
+    case err == nil:
+        return
+    case errors.As(err, &exit) && exit.ExitCode() >= 0:
+        os.Exit(exit.ExitCode())
+    case errors.Is(err, context.Canceled):
+        os.Exit(130)
+    default:
+        fmt.Fprintln(os.Stderr, err)
+        os.Exit(1)
+    }
+}
+```
+
+Supply `func run(ctx context.Context) error` in your application. Open resources there and defer their cleanup. The example maps cooperative cancellation to exit status 130 for both SIGINT and SIGTERM, and you can choose another code.
+
+How it works:
+
+- The supervisor starts a fresh copy of your executable in the foreground process group. Both processes run initialization and argument parsing, so choose the same branch in both.
+- Do not read standard input, open a model or start native work before you call `Run`. Arguments and standard streams pass through unchanged.
+- An extra pipe on file descriptor 3 of the worker carries cancellation. The worker removes the private environment marker and marks the descriptor close-on-exec before it calls your function.
+- SIGINT and SIGTERM sent to the supervisor, or to its foreground group, cancel the worker's context. The worker itself ignores those signals. Closing the pipe cancels the context too, which also happens if the supervisor exits.
+- Context values and deadlines are local to each process. If the supervisor's context expires, that is forwarded as cancellation.
+- `Run` waits for your function to return. A blocking native call, or a read from standard input, needs its own cancellation strategy.
+- Call `Run` once, at the command-line boundary. The supervisor works with cgo disabled. On non-Unix platforms, `Run` returns `errors.ErrUnsupported`, so handle that and run directly.
+
+## The nyancl command
+
+The `nyancl` command uses the supervisor itself when you pass `-backend cuda` on Unix, and it exits with status 130 if the run is cancelled. CPU and ROCm runs stay in one process.

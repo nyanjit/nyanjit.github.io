@@ -1,0 +1,106 @@
+---
+title: FAQ
+description: Short answers to common questions about targets, safety, Go calls, values across blocks and inspecting generated code.
+---
+
+## General
+
+### Does NyanJIT need cgo or a patched Go toolchain?
+
+No. NyanJIT is pure Go, builds with the stock toolchain and needs no C toolchain. Generated code calls C, Go and system calls directly. The optional `foreign` package supplies C function pointers and Go callbacks as call targets, also without cgo. In a `CGO_ENABLED=0` build the `execution` package provides the Go runtime's cgo hooks itself, so the binary links `libc.so.6` and `libpthread.so.0` dynamically. For a static executable that needs no Go-to-C transitions, build with `-tags=nyanjit_no_fakecgo`; binding foreign code and registering callbacks then return errors matching `execution.ErrUnsupported`. Use the same tag when your binary also links purego, whose own hooks would otherwise clash.
+
+### Which targets can execute code?
+
+Linux/amd64 and Linux/arm64 are primary. Linux/386, riscv64, ppc64le (POWER8+) and loong64 are experimental. All six support integer, memory, control-flow, ABI and FP32/FP64 operations. ppc64le and loong64 also support C calls and callbacks and registered pointer-free Go calls. Unsupported lowering returns an error.
+
+Native execution is Linux-only. On other operating systems `execution` reports `ErrUnsupported`. See [Platforms](./platforms.mdx) for the full matrix and Go version support.
+
+### Which Go versions are supported?
+
+The modules support Go 1.26 and 1.27, including the managed-call path. The runtime-facing features (split prologues, several Go result words, write-barrier stores, asynchronous preemption of async-safe scopes) are verified for both releases. Other releases build without them. See [Platforms](./platforms.mdx#go-versions).
+
+### Is NyanJIT a sandbox?
+
+No. Building or calling native code with NyanJIT is equivalent to using Go's `unsafe` package. IR validation checks structure, types, widths and resource limits, but it cannot prove memory addresses, callee contracts or loop termination. See [Safety and trust model](./safety.mdx).
+
+### How does NyanJIT compare with other Go JIT projects?
+
+See [Comparison with other projects](./comparison.mdx) and [Performance](./performance.mdx).
+
+## Inspecting and targeting code
+
+### Can I inspect code without executing it?
+
+Yes. `Unit.Report` and `Unit.Listing` never encode or map anything. `Unit.Template` gives bytes, relocation records and the report. `Template.Bytes` returns fully linked bytes when a mapping address is unnecessary.
+
+For 386 literal-pool loads, `Template.Bytes` returns `compile.ErrCodeBaseRequired`. Use `Template.Bind` to map and link automatically, or `Template.LinkAt` when the final address is known.
+
+Lower code meant for another process (an executable file, for example) with `compile.ContextExternal`, which permits system calls and encodes for any target. An external unit that uses `FSin`, `FCos` or `FTan` carries their 4/π table after its code. On 386 its address is absolute, so `Bytes` returns `compile.ErrCodeBaseRequired` and `LinkAt` links it.
+
+See [Listings](../compiler/listings.mdx) and [Targets](../compiler/targets.mdx).
+
+### Can I generate code for an architecture other than the host's?
+
+Yes, for reports, listings and encoded bytes. Set `TargetSpec.Architecture` explicitly. An explicit architecture uses that architecture's baseline CPU unless you pass a profile, and never probes the host. Callable code needs the host architecture, except that a `ContextExternal` unit encodes for any supported target and CPU profile. See [CPU profiles](./cpu-profiles.mdx).
+
+### Is a `Target` safe to share?
+
+Yes. It is meant to be shared: its buffer pool is what makes repeated compilation cheap, and `NewTarget` returns the same `Target` for equal specs. With `Harden` disabled, the same program and function settings give identical output whether a `Target` is fresh or warm, and with or without concurrent use.
+
+### Why does my listing show nops before a loop?
+
+Both tiers pad each loop header to a multiple of 16 bytes by default (`TargetSpec.LoopAlignment`), so the loop starts on an aligned boundary. Set `LoopAlignment` to 1 to turn it off, or to 32 or 64 for wider alignment. See [Targets](../compiler/targets.mdx#loop-alignment).
+
+### Does a `Switch` become a jump table?
+
+A switch with at least eight runs of cases, covering at least 40% of the values its selector can take, lowers to a jump table at both tiers. Hardened functions use compare trees. `compile.Func.MinJumpTableRanges` and `MinValueTableCases` change the thresholds. See [Tuning generated code](../compiler/tuning.mdx#switch-lowering).
+
+## Building programs
+
+### When is a value invalid in another block?
+
+When its definition does not dominate that block, for example a value defined in one arm of a branch and used after the arms merge. Keep it in a `Var`, set on each arm. Values created inside a scope also expire at its `Leave` unless they are exported. See [Blocks and control flow](./ir/control-flow.mdx#the-dominance-rule) and the [Builder guide](../builder/control-flow.mdx).
+
+### Do I have to construct SSA or write phis?
+
+Not with the Builder. Values that differ by path merge through scoped `Var`s. If you emit IR directly with `ir.ProgramBuilder`, you can use block parameters, which map directly onto phis. See [Emitting IR directly](../advanced/raw-ir.mdx).
+
+### Why does a signed comparison of narrow values depend on the target?
+
+Branch predicates compare the operands' register image, in which narrow values are zero-extended. A signed condition on an operand narrower than 64 bits therefore depends on the target when you emit raw IR. Sign-extend such operands to 64 bits first, as `Builder.Compare` does. Unsigned and equality conditions agree everywhere. See [Predicates](./ir/predicates.mdx#comparison-width).
+
+### How do I write one program that works on 32-bit and 64-bit targets?
+
+Use native-width values (`ParamNative`, `ConstNative`, `CastNative`). They take the target's pointer width, so one program built on any host lowers for every target. `Data` views, `StackData` and cells embed the building process's Go layouts and lower only for targets of its pointer width. See [Native values](./ir/types.mdx#native-values).
+
+### What happens when a division has a zero divisor?
+
+It depends on the `DivisionSemantics`. The Builder's default (`DivisionZero`) gives 0 for `x / 0` and `x` for `x % 0`, as arm64 does. `DivisionAllOnes` gives all ones, as RISC-V does. `DivisionUnchecked` emits the bare instruction, and x86 raises `SIGFPE` if you break the promise of a nonzero divisor. See [Integer operations](./ir/integer.mdx#division-semantics).
+
+### Do floating-point results have canonical NaNs?
+
+No. A NaN result is a quiet NaN, but its payload and sign bit depend on the target. If you NaN-box values, canonicalize them. See [Floating point](./ir/floating-point.mdx#nans-and-status-flags).
+
+## Calling Go and the runtime
+
+### Can generated code call Go functions?
+
+Yes, with `Func{Context: compile.ContextGoManaged}`, which registers the pointer-free generated frame with the Go runtime. A C ABI entry can reach this path through a Go runtime callback trampoline. Arbitrary foreign threads cannot call Go through generated code. See [Calling Go from generated code](../builder/calling-go.mdx).
+
+### How many Go-managed functions can I bind?
+
+Registration with the Go runtime is permanent and capped at 4,096 per process (`goregister.MaxRegisteredFunctions`). A `BindGroup` takes one registration for all its members. Bind once and reuse the `Code`, or group related functions. See [Safety and trust model](./safety.mdx#go-runtime-contract).
+
+### Can the Go runtime preempt a long-running generated loop?
+
+Only inside an async-safe scope (`Builder.Enter(builder.AsyncSafe)`) in a `ContextGoManaged` function, and not with Go releases other than 1.26 and 1.27 or with `GODEBUG=asyncpreemptoff=1`. On ppc64le the runtime saves only the floating-point half of the vector registers and returns through CTR, so code between a vector's computation and its last use is not preemptible, and a marked scope gets no CTR loops. A loop whose body is mostly vector code has few preemptible points. Elsewhere an unbounded loop delays GC and stop-the-world operations until it ends. A Go context cancellation cannot interrupt a running JIT loop, so emit your own iteration limits. See [Safety and trust model](./safety.mdx#preemption).
+
+### How do I pass Go memory to generated code safely?
+
+Use `code.Call(execution.Words(&value)...)` rather than hand-built `uintptr` values. `Words` retains roots through callbacks and stack growth. See [Safety and trust model](./safety.mdx#passing-go-memory-to-generated-code) and [Calling generated code from Go](../calling-from-go.mdx).
+
+## Limits
+
+### How large can a function be?
+
+Lowering enforces limits on spill words (4,096), frame bytes, predicate nodes (16,384), branch range, argument counts and cross-block values. Each is reported as a `*compile.LimitError` wrapping `ErrBackendLimit`, with a suggested remedy. See [Backend limits](./ir/limits.mdx).

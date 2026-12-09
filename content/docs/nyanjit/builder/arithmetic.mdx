@@ -1,0 +1,243 @@
+---
+title: Arithmetic
+description: Predicates, integer widths and shifts, division, bit operations and floating point in the NyanJIT Builder.
+---
+
+Integer and floating point operations share `Value` handles. The operation, not the value, decides how its bits are interpreted. `Add` treats two values as wrapping integers, `FAdd` treats them as IEEE 754 bit patterns.
+
+## Predicates
+
+A `Predicate` is a boolean condition for `Branch`. It is built from comparisons and combined with `And`, `Or` and `Not`, with no depth limit:
+
+| Constructor | Condition |
+| --- | --- |
+| `Compare(x, cond, y)` | `x cond y` for two integers of the same width. |
+| `CompareImmediate(x, cond, imm)` | `x cond imm` for a signed 64-bit immediate. For unsigned conditions the immediate's bit pattern is used. |
+| `IsZero(x)` | `x == 0`. |
+| `IsNegative(x)` | `x` is negative at its width. |
+| `Overflow(v)` | Signed overflow of the `Add`, `Sub` or `Mul` that defined `v`. |
+| `Carry(v)` | Carry out of the `Add`, or borrow from the `Sub`, that defined `v`. |
+| `FComparePredicate(x, cond, y)` | A floating point comparison, as `FCompare` below. |
+
+The integer conditions in `ir` are:
+
+| Signed | Unsigned | Equality |
+| --- | --- | --- |
+| `ir.BranchLess`, `ir.BranchLessEqual`, `ir.BranchGreater`, `ir.BranchGreaterEqual` | `ir.BranchBelow`, `ir.BranchBelowEqual`, `ir.BranchAbove`, `ir.BranchAboveEqual` | `ir.BranchEqual`, `ir.BranchNotEqual` |
+
+Predicate methods `And`, `Or` and `Not` compose predicates. `Branch` continues after the call when the predicate is false, so follow it with `Jump` to select one of two labels:
+
+```go
+x := b.Param()
+inRange := b.Compare(x, ir.BranchLess, b.Const(10)).And(b.Compare(x, ir.BranchGreater, b.Const(2)))
+yes, no := b.NewLabel(), b.NewLabel()
+b.Branch(inRange, yes)
+b.Jump(no)
+```
+
+`Branch` rejects predicates above `ir.MaxPredicateNodes` (16,384) expanded nodes, counting each use of a shared subtree. `Finish` then returns a `*compile.LimitError` with `Kind` `compile.LimitPredicateNodes`.
+
+### Overflow and carry
+
+`Overflow` and `Carry` are anchored to the value that produced them, so a branch on them can use the target's flags directly. A branch on `Overflow` uses `JO` (amd64, 386) or `B.VS` (arm64) when the target still holds the arithmetic's flags: sums and differences of 32 or 64 bits on amd64, arm64 and 386, amd64 64-bit products and 386 32-bit products. Elsewhere the Builder computes the condition from ordinary operations.
+
+```go
+x, y := b.ParamBits(32), b.ParamBits(32)
+sum := b.Add(x, y)
+overflowed := b.NewLabel()
+b.Branch(b.Overflow(sum), overflowed)
+b.Return(b.CastNative(sum))
+b.Bind(overflowed)
+b.Return(b.ConstNative(0xdead))
+```
+
+With 32-bit operands, `1 + 2` returns `3` and `0x7fffffff + 1` returns `0xdead`.
+
+### Predicates as values
+
+| Method | Result |
+| --- | --- |
+| `CompareValue(x, cond, y)` | `1` or `0` at the operands' width (64 bits for 128-bit operands). Signed conditions compare at the operands' own width. |
+| `PredicateValue(p, bits)` | `1` or `0` of 8, 16, 32 or 64 bits for any predicate, including `And`/`Or`/`Not` trees. It evaluates every comparison, with no branch. |
+| `Select(c, x, y)` | `x` when `c` is nonzero, otherwise `y`. |
+
+`Select(b.PredicateValue(p, 64), x, y)` is a branchless select.
+
+## Integer widths and shifts
+
+Integer values carry a width of 8, 16, 32, 64 or 128 bits, or are [native](./values.mdx#native-values). Arithmetic wraps at the value width, and both operands must have the same width.
+
+| Operation | Methods |
+| --- | --- |
+| Add, subtract, multiply | `Add`, `Sub`, `Mul` (low half of the product), `MulConst(c)` |
+| Bitwise | `And`, `Or`, `Xor` |
+| Shifts and rotations by a constant | `ShiftLeft(v, n)`, `ShiftRight(v, n)` (logical), `ShiftRightArithmetic(v, n)`, `RotateLeft(v, n)`, `RotateRight(v, n)` |
+| Shifts and rotations by a value | `ShiftLeftBy(v, count)`, `ShiftRightBy`, `ShiftRightArithmeticBy`, `RotateLeftBy`, `RotateRightBy` |
+| High half of a product | `MulHigh` (unsigned), `MulHighSigned` |
+| Minimum and maximum | `MinSigned`, `MinUnsigned`, `MaxSigned`, `MaxUnsigned` |
+| Bit counting | `LeadingZeros`, `TrailingZeros`, `OnesCount` |
+| Byte order | `ReverseBytes` |
+
+- Logical shifts return zero for counts of at least the width, and arithmetic right shifts fill with the sign bit. Rotations reduce the count modulo the width. The constant forms take a `uint8` count; the `*By` forms take a `Value`.
+- `MulHigh` and `MulHighSigned` return the high half of the full double-width product of two integers of 8, 16, 32 or 64 bits. With `Mul` they give the whole product. For example `MulHigh(1<<63, 4)` is `2`.
+- `LeadingZeros`, `TrailingZeros` and `OnesCount` return a value of the input's width. For zero, the first two return the width and `OnesCount` returns zero.
+- `ReverseBytes(x)` reverses the byte order of a 16-, 32-, 64- or 128-bit integer. It lowers to `BSWAP`, `REV`, `rev8` with Zbb, or `revb.*`.
+- For a signed value narrower than 64 bits, widen with `SignExtend` before signed arithmetic:
+
+```go
+x := b.Param()
+b.Return(b.SignExtend(b.CastUnsigned(x, 8), 8)) // 0xff becomes 0xffffffffffffffff
+```
+
+An arithmetic right shift of a 32-bit value `0x80000000` by 4 gives `0xf8000000`, and an 8-bit shift left of `0xff` by 3 gives `0xf8`: results stay at their width.
+
+## Integer division
+
+`Div` and `Rem` divide unsigned integers of 8, 16, 32 or 64 bits toward zero; `DivSigned` and `RemSigned` divide signed ones. A signed remainder has the dividend's sign. 128-bit values have no division.
+
+No division traps by default:
+
+| Case | Quotient | Remainder |
+| --- | --- | --- |
+| Divide by zero | `0` | the dividend |
+| Signed `MIN / -1` | `MIN` | `0` |
+
+`SetDivisionSemantics(s)` changes the rule for later divisions, and the `...With` forms (`DivWith`, `DivSignedWith`, `RemWith`, `RemSignedWith`) choose it for one operation:
+
+| Semantics | Behavior |
+| --- | --- |
+| `ir.DivisionZero` (default) | As in the table above; matches arm64. |
+| `ir.DivisionAllOnes` | `x / 0` is all ones (unsigned) or `-1` (signed), the remainder is `x`, as RISC-V does. |
+| `ir.DivisionUnchecked` | Emits the bare instruction for front ends that have already checked the divisor. A zero divisor or signed `MIN / -1` has unspecified results and may trap (x86 raises `SIGFPE`). |
+
+```go
+b.SetDivisionSemantics(ir.DivisionAllOnes)
+b.Return(b.Div(x, b.Const(0))) // all ones
+```
+
+## Inline functions
+
+`Builder.Intrinsic(id, args...)` applies a pure inline operation named by an ID from `github.com/nyanjit/nyanjit/backend/intrinsic`. The compiler selects the implementation, and no call, symbol or runtime registry is involved. `id.Result` checks the operand types and `id.Native` reports whether the specified CPU has a native form.
+
+```go
+import "github.com/nyanjit/nyanjit/backend/intrinsic"
+
+angle := b.FAtan2(y, x)                         // the typed method
+same := b.Intrinsic(intrinsic.FAtan2, y, x)     // the same operation by ID
+```
+
+| Family | IDs | Notes |
+| --- | --- | --- |
+| Scalar math | The names of the [math library](#the-math-library) methods, such as `FSin`, `FExp`, `FPow` and `FAtan2`, and the rounding functions `FFloor`, `FCeil`, `FTrunc`, `FRound` and `FRoundToEven` | Scalar IEEE 754 patterns of 32 or 64 bits. Available in every build. The rounding functions keep the sign of zero and quiet a signaling NaN. |
+| Sign | `FNeg`, `FAbs`, `FCopySign` | Exact sign-bit operations that keep NaN payloads. |
+| Carryless multiplication | `VCarrylessMul(left, right)` | See [SIMD](./simd.mdx#carryless-multiplication). Available in every build. |
+| Packed estimates | `RCPPS`, `RSQRTPS` | See [SIMD](./simd.mdx#packed-estimates-and-register-clears). Available in every build. |
+| Crypto | `CRC32C`, and the SHA-1 and SHA-256 primitives | Lowering needs `-tags nyanjit_crypto`. |
+
+Use the typed Builder methods for floating point arithmetic, conversions and comparisons (`FAdd`, `FMul`, `FToSigned`, `FCompare` and the rest). Each records its own core operation, and strict `FMul` and `FAdd` stay separate operations, so use a deferred expression to permit contraction or `FMA` to require it.
+
+### Crypto primitives
+
+Every build can name, validate and interpret the crypto IDs. CPU profiles and `Report().CPU()` describe the matching hardware features (`crc32`, `sha1`, `sha2`, `sse4.2`, `sha`) even in an untagged build. Lowering the calls to machine code, expansions included, requires `-tags nyanjit_crypto`. Without the tag, lowering returns an error that names the tag and matches `compile.ErrUnsupported`.
+
+```go
+// acc is a 32-bit scalar, word an 8-, 16-, 32- or 64-bit scalar.
+next := b.Intrinsic(intrinsic.CRC32C, acc, word)
+```
+
+`CRC32C` updates the accumulator with the low byte first, using the reflected Castagnoli polynomial `0x82f63b78` and no initial or final complement. The SHA primitives take and return `ir.Vec(4, 32)` vectors in the lane order of the instruction they are named after, with lane 0 the low word. They do not pad messages or compute whole digests. Where the target lacks the instruction, an integer expansion produces the same result and may substantially increase code size. The [intrinsic reference](https://github.com/nyanjit/nyanjit/blob/main/docs/intrinsics.md) lists every ID with its arguments and CPU feature.
+
+## Floating point
+
+Floating point values are IEEE 754 bit patterns in ordinary values. `Float32(f)` and `Float64(f)` create constants.
+
+| Group | Methods |
+| --- | --- |
+| Arithmetic | `FAdd`, `FSub`, `FMul`, `FDiv` on two matching 32- or 64-bit values; `FSqrt` |
+| Fused multiply-add | `FMA(x, y, z)` |
+| Sign | `FNeg`, `FAbs`, `FCopySign(x, y)` |
+| Minimum and maximum | `FMin`, `FMax` (IEEE 754-2019: a NaN if either is NaN, and `-0` below `+0`) |
+| Comparison | `FCompare`, `FComparePredicate` |
+| Conversion | `FConvert(x, bits)`, `FFromSigned`, `FFromUnsigned`, `FToSigned`, `FToUnsigned` |
+| Rounding | `FFloor`, `FCeil`, `FTrunc`, `FRound` (ties away from zero), `FRoundToEven` |
+| Math library | `FSin`, `FCos`, `FTan`, `FAsin`, `FAcos`, `FAtan`, `FAtan2`, `FSinh`, `FCosh`, `FTanh`, `FAsinh`, `FAcosh`, `FAtanh`, `FExp`, `FExp2`, `FExpm1`, `FLog`, `FLog2`, `FLog10`, `FLog1p`, `FPow`, `FCbrt`, `FHypot` |
+
+All have `Value` method forms that compose deferred expressions, for example `x.FMul(y).FAdd(z)`.
+
+By default, function boundaries pass these bit patterns as integers. Pass `ParamBits(64)` inputs, give their bits to `Code.Call`, and reinterpret the returned bits with `math.Float64frombits`:
+
+```go
+b := nyanjit.NewBuilder()
+x, y := b.ParamBits(64), b.ParamBits(64)
+b.Return(b.FAdd(x, y))
+program, err := b.Finish()
+if err != nil { log.Fatal(err) }
+
+code, err := nyanjit.Compile(program, compile.TargetSpec{}, compile.Func{ABI: abi.C})
+if err != nil { log.Fatal(err) }
+defer code.Close()
+
+// Words splits each 64-bit argument into two words on 32-bit hosts;
+// CallPair and Wide return the 64-bit result portably.
+lo, hi, err := code.CallPair(execution.Words(1.5, 2.25)...)
+if err != nil { log.Fatal(err) }
+fmt.Println(math.Float64frombits(execution.Wide(lo, hi))) // 3.75
+```
+
+To pass and return floating point values in floating point registers, declare `abi.WordFloat` words with `ParamWord` and `Results`, as described in [FFI and system calls](./ffi.mdx#call-boundaries-and-signatures). With a Go ABI entry, `Code.Func` then accepts a `func(float64, float64) float64`.
+
+### Fused multiply-add
+
+`FMA(x, y, z)` requests a hardware-fused `x*y+z` with one rounding step, and compilation requires a hardware FMA instruction. A deferred expression such as `x.FMul(y).FAdd(z)` is contracted to one FMA instruction when its multiply has one use and the CPU supports FMA; otherwise it stays a multiply followed by an add. Explicitly emitted `FMul` and `FAdd` keep separate rounding. On amd64, an explicit target uses baseline instructions, so set `CPU: abi.CPUProfile{Extensions: []string{"fma"}}` to permit FMA3, AVX and contraction. See [CPU profiles](../reference/cpu-profiles.mdx).
+
+### Comparisons
+
+`FCompare(x, cond, y)` returns 1 or 0 at the operands' width, and `FComparePredicate` returns a predicate for `Branch`. The conditions are IEEE 754 relations. The ordered ones (`ir.FloatEqual`, `ir.FloatLess`, `ir.FloatLessEqual`, `ir.FloatGreater`, `ir.FloatGreaterEqual`) are false when an operand is NaN. `ir.FloatNotEqual` is true then, as Go's `!=` is. Each condition has a negation: `ir.FloatUnorderedGreaterEqual` negates `ir.FloatLess`, and so on. `ir.FloatOrdered` and `ir.FloatUnordered` test for NaN, and `ir.FloatOrderedNotEqual` and `ir.FloatUnorderedEqual` complete the set.
+
+```go
+x, y := b.ParamBits(64), b.ParamBits(64)
+yes := b.NewLabel()
+b.Branch(b.FComparePredicate(x, ir.FloatLess, y), yes)
+b.Return(b.Const(0))
+b.Bind(yes)
+b.Return(b.Const(1))
+```
+
+This returns 1 for `1.0 < 2.0` and 0 when either argument is NaN.
+
+### Sign operations
+
+`FNeg(x)` flips the sign bit, `FAbs(x)` clears it, and `FCopySign(x, y)` gives `x` with the sign of `y`. They are exact IEEE 754 sign operations that keep NaN payloads, and on floating point registers they use the target's sign instructions where it has them.
+
+### Conversions
+
+`FConvert(x, bits)` converts between binary32 and binary64, following the current floating point rounding mode. `FFromSigned(x, bits)` and `FFromUnsigned(x, bits)` convert a 32- or 64-bit integer to a float of `bits`. `FToSigned(x, bits)` and `FToUnsigned(x, bits)` truncate a float toward zero to an integer of `bits`.
+
+A NaN or out-of-range value saturates by default, and NaN gives 0. `SetConversionSemantics(ir.ConversionNative)` or the `...With` forms (`FToSignedWith`, `FToUnsignedWith`) choose the target's native result instead, which never traps but depends on the target:
+
+```go
+x := b.ParamBits(64)
+b.Return(b.FToSigned(x, 32))
+// 1e20 -> 2147483647, NaN -> 0, -3.9 -> -3
+```
+
+### The math library
+
+`FSin`, `FCos`, `FExp`, `FPow` and the rest expand inline into portable algorithms. The expansions include full-range trigonometric argument reduction and special-value handling and make no helper calls, so they work in any [call context](./abi.mdx#call-contexts). Their stack and workspace needs depend on register pressure. Binary32 inputs are widened for evaluation and rounded back to binary32. The [dctlogo example](../examples.mdx#dctlogo) uses `FCos` and `FSqrt` in nested loops.
+
+### Floating point status
+
+Arithmetic follows the current CPU floating point environment. `Report.FPStatusModified()` reports possible floating point status changes separately from integer flags, and `Report.ClobberedFPRegisters()` lists the floating point registers the code modifies. See [Listings](../compiler/listings.mdx).
+
+### Targets
+
+Floating point arithmetic is emitted on all six architectures:
+
+- **386** requires SSE2. Values stay in XMM registers, with integer words or pairs at ABI boundaries, and constants use a shared read-only pool whose absolute loads are rebased for each binding. Explicit FMA is unsupported and returns `compile.ErrBackendLimit`.
+- **amd64** FMA requires FMA3, which an explicit target must request as above.
+- **ppc64le** uses POWER8 instructions for FP32 and FP64, including single-precision FMA.
+- **loong64** uses baseline scalar floating point and FMA and keeps values and variables in f8 through f23.
+
+## Next
+
+[Memory and data](./memory-and-data.mdx) covers loads, stores and views of Go data.

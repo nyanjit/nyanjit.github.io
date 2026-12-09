@@ -1,0 +1,15 @@
+{
+  "title": "Guides",
+  "pages": [
+    "kernels-and-commands",
+    "prepared-plans",
+    "tensor-programs",
+    "typed-storage",
+    "sessions-and-placement",
+    "cuda",
+    "rocm",
+    "resident-loops",
+    "inline-c",
+    "cancellation"
+  ]
+}

@@ -1,0 +1,59 @@
+---
+title: Floating point
+description: Scalar IEEE 754 operations, conversions, comparisons and their target-dependent corners.
+---
+
+All floating-point opcodes need `Bits` of 32 or 64 and operands of that width, except `OpFConvert` and the integer conversions. Results are IEEE 754 operations rounded in the target's current floating-point environment, which by default rounds to nearest, ties to even. The IR does not change that environment. Whether subnormals are flushed depends on the environment the host leaves in place.
+
+Floating-point values are ordinary scalar bit patterns (see [Types](./types.mdx#integers-and-floats)). Floating-point operations reject native-width operands, so cast first.
+
+| Opcode | Operands | Semantics |
+|---|---|---|
+| `OpFAdd`, `OpFSub`, `OpFMul`, `OpFDiv` | `A`, `B` | `A+B`, `A-B`, `A*B`, `A/B`, each rounded once. |
+| `OpFAdd` with `Contract` | `A`, `B`, at least one of them an `OpFMul` | Permits contracting a single-use `FMul` operand into one fused multiply-add when the target has FMA. The result can then differ from separate rounding, and depends on the CPU. |
+| `OpFMA` | `A`, `B`, `C` | `A*B + C` with one rounding. It needs a hardware FMA: there is none on 386, and amd64 needs FMA3 in the [CPU profile](../cpu-profiles.mdx). Otherwise lowering returns `ErrBackendLimit`. |
+| `OpFSqrt` | `A` | Square root. -0 gives -0, and a negative nonzero operand gives NaN. |
+| `OpFConvert` | `A` of `96 - Bits` bits | Converts binary64 to binary32 (`Bits == 32`, rounding in the current mode) or binary32 to binary64 (`Bits == 64`, exact). |
+| `OpFFromSigned`, `OpFFromUnsigned` | integer `A` of 32 or 64 bits | Converts the signed or unsigned integer to binary32 or binary64 (`Bits`), rounding in the current mode. |
+| `OpFToSigned`, `OpFToUnsigned` | float `A` of 32 or 64 bits, `Imm` = `ConversionSemantics` | Truncates toward zero to a signed or unsigned integer of `Bits` (32 or 64). |
+| `OpFCompare` | `A`, `B`; `Imm` = `FloatCondition` | 1 when the condition holds and 0 otherwise, at width `Bits`. |
+| `OpFMin`, `OpFMax` | `A`, `B` | The IEEE 754-2019 minimum or maximum: a NaN when either operand is a NaN, and -0 orders below +0. |
+| `OpFProductError` | `A`, `B`, `C`, `Bits == 64` | The exact residual `A*B - C`, where `C` must be `A*B` rounded to binary64, and `A` and `B` must be finite and scaled so that no intermediate of a Dekker split overflows or underflows. Validation checks only references and widths. Results outside this contract are unspecified and may differ by CPU profile: targets with FMA use it, and others use Dekker's algorithm. |
+
+## Conversion semantics
+
+For `OpFToSigned` and `OpFToUnsigned`, `Imm` says what a NaN or a value outside the result's range gives.
+
+| `ConversionSemantics` | Result for NaN or out of range |
+|---|---|
+| `ConversionSaturate` (0, the Builder's default) | Clamps to the range (0 to the maximum for unsigned results) and gives 0 for NaN, as Wasm's saturating truncation does. |
+| `ConversionNative` (1) | Gives what the target's conversion instruction gives. It never traps, but the result depends on the target. |
+
+## Comparisons
+
+`FloatCondition` names IEEE 754 relations in pairs, each the negation of the other (`c^1`).
+
+| Condition | Negation |
+|---|---|
+| `FloatEqual` (Go's `==`) | `FloatNotEqual` (Go's `!=`) |
+| `FloatLess` | `FloatUnorderedGreaterEqual` |
+| `FloatLessEqual` | `FloatUnorderedGreater` |
+| `FloatGreater` | `FloatUnorderedLessEqual` |
+| `FloatGreaterEqual` | `FloatUnorderedLess` |
+| `FloatOrdered` | `FloatUnordered` |
+| `FloatOrderedNotEqual` | `FloatUnorderedEqual` |
+
+An ordered relation is false when either operand is NaN, and an unordered one is then true. -0 equals +0. Whether a quiet NaN raises the invalid-operation flag depends on the target.
+
+## NaNs and status flags
+
+- **NaNs.** A NaN result is a quiet NaN. Its payload and sign bit depend on the target, so front ends that NaN-box must canonicalize. Signed zeros follow IEEE 754.
+- **Status flags.** Floating-point status flags may change. `abi.Report.FPStatusModified()` says whether code can modify them.
+
+## Target notes
+
+- All six targets emit scalar floating point. 386 requires SSE2.
+- RISC-V keeps binary32 values NaN-boxed in FP registers.
+- POWER keeps binary32 values in double format in FP registers.
+
+These representation differences are invisible at the IR level. How floats cross call boundaries is described under [Signatures](./signatures.mdx) and [Calls](./calls.mdx#signatures-and-float-passing). Vector forms of these operations are listed under [Vectors and masks](./vectors.mdx).

@@ -1,0 +1,98 @@
+---
+title: Tuning generated code
+description: Per-function options that change how switches, two-way returns and loop blocks are lowered, and when to use them.
+---
+
+Most programs need none of these options. They change the shape of the generated code, never what the function computes, and each has a default that suits typical code. Set them on `compile.Func` when you know something about the function that the compiler cannot see, and check the effect in a [listing](./listings.mdx) or the [report](./lowering.mdx#inspecting-the-report).
+
+| Option | Affects | Default |
+| --- | --- | --- |
+| [`MinJumpTableRanges`](#jump-tables) | `Switch` | Eight runs of cases |
+| [`MinValueTableCases`](#constant-lookup-tables) | `Switch` that returns constants | Off |
+| [`PreferSelectReturns`](#select-returns) | A two-way return, optimized tier on arm64 | Off |
+| [`LateBlockSearchDepth`](#late-blocks) | Register choice at loop blocks, baseline engine | 0 |
+| [`TargetSpec.LoopAlignment`](./targets.mdx#loop-alignment) | Nop padding before loop headers | 16 bytes |
+| `PreferCompactLoops`, `SkipDeadVarInitializers` | See [function settings](./targets.mdx#function-settings) | Off |
+
+## Switch lowering
+
+`Builder.Switch` (and `TermSwitch` in raw IR) lowers one of three ways:
+
+- A **compare tree**. One unsigned comparison sends selectors at or above `len(cases)` to the default. A binary search over the runs of consecutive equal destinations picks the rest. This is the general form and works for any switch.
+- A **jump table**: one indirect jump through a table of 32-bit offsets, with the selector clamped to the default entry without a branch.
+- A **constant lookup table**: a load from a table in the code, for a switch whose arms only return constants.
+
+Hardened functions always use compare trees, because an indirect jump is what branch-target injection steers, and a lookup table is turned off too. See [hardening](./hardening.mdx).
+
+### Jump tables
+
+Both tiers use a jump table for a dense switch by default. A switch qualifies when it has at least eight runs of cases (adjacent cases with the same destination count as one run) and the number of runs is at least 40% of the case values the selector's width can reach. The table has one entry per reachable case, holes included, and the default last.
+
+For a 32-bit selector with eight distinct destinations, the arm64 baseline listing starts like this:
+
+```asm
+0000  ubfm X0, X0, #0, #31
+0004  movz X1, #0x8
+0008  cmp X0, X1
+000c  csel X1, X0, X1, lo
+0010  adr X16, 0x20
+0014  ldrsw X17, [X16, X1, lsl #2]
+0018  add X16, X16, X17
+001c  br X16
+0020  .word 0x44-0x20
+```
+
+`MinJumpTableRanges` changes the run threshold:
+
+| Value | Meaning |
+| --- | --- |
+| 0 | Eight runs. |
+| a positive number | At least that many runs. The density rule still applies. |
+| -1 | Never use a jump table for this function. |
+| below -1 | `ErrInvalidFunction`. |
+
+Other conditions can still keep a compare tree. A selector wider than the target's registers (a 64-bit selector on 386) does. So does a baseline-engine function on a target with no free register at the switch for the table's temporary or its index. Report on the result with `Report().MayReadMemory()` and the listing.
+
+Lower the threshold to use tables for smaller switches, and raise it, or use -1, to keep compare trees.
+
+### Constant lookup tables
+
+A switch that returns a different constant per case can load its result instead of jumping. `MinValueTableCases` turns this on and sets how many reachable case values it takes: a positive number is the minimum, and zero or -1 leaves it off. Reachable values count repeated destinations and holes, and exclude the default entry.
+
+```go
+f := compile.Func{ABI: abi.C, MinValueTableCases: 8}
+```
+
+For the eight-case switch above, the arm64 listing becomes a clamped load of the table:
+
+```asm
+0000  ubfm X0, X0, #0, #31
+0004  mov X1, X0
+0008  cmp X0, #8
+000c  movz X2, #0x8
+0010  csel X0, X1, X2, lo
+0014  adr X1, 0x20 # literal
+0018  ldr X0, [X1, X0, lsl #3]
+001c  ret
+```
+
+The lookup applies only when:
+
+- the switch is the function's entry block and passes no edge arguments;
+- every arm returns one integer constant of the same width (8, 16, 32 or 64 bits) and does nothing else, with no Vars, scopes, calls, system calls, vector operations or faulting accesses in the function;
+- the selector fits one general register; and
+- the function is not hardened.
+
+A function that does not qualify keeps its ordinary lowering. An eligible lookup wins over a jump table. Because it reads the table from the code, the report shows a memory read, and the code pages must be readable. Only the baseline engine builds lookup tables. At `TierOptimized` that engine lowers the function first, so the option works at both tiers, and the SSA pipeline uses `MinJumpTableRanges` alone.
+
+## Select returns
+
+`PreferSelectReturns` lets the optimized tier on arm64 return one of two register values with `CSEL` instead of a conditional branch, for a function that is one comparison and two returns. The rewrite is off by default and does nothing at `TierBaseline`, on other architectures, under `Harden`, or when the predicate is compound or an arm has effects. Use it when the outcome is hard to predict and both results are already in registers. A well-predicted branch can be faster inside a dependent loop. `Builder.Select` is independent of the option.
+
+## Late blocks
+
+The baseline engine allocates blocks in layout order. When a block is entered only from a block that comes later in the layout, such as a loop block reached only by a back edge, no edge has set its entry registers yet when its turn comes, and every live value starts in memory.
+
+`LateBlockSearchDepth` bounds how far the engine searches back through predecessors to allocate one first, so that its edge sets the block's entry registers. The code stays in layout order. Zero considers only the block's immediate predecessors that an edge has already reached. Each further level also tries predecessors of unreached predecessors. A negative value is `ErrInvalidFunction`.
+
+Code does not change when every block is reached before it is allocated, and the SSA pipeline ignores the option. A translator whose loops are entered through a budget-checked back edge placed later in the layout is the typical case for a nonzero depth.

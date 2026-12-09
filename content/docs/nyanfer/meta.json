@@ -1,0 +1,17 @@
+{
+  "title": "Nyanfer",
+  "description": "A Go inference engine for local language models, built on NyanCL",
+  "icon": "Brain",
+  "root": true,
+  "pages": [
+    "index",
+    "installation",
+    "quick-start",
+    "---Models---",
+    "...models",
+    "---Guides---",
+    "...guides",
+    "---Reference---",
+    "...reference"
+  ]
+}

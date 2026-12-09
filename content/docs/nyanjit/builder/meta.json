@@ -1,0 +1,15 @@
+{
+  "title": "Builder guide",
+  "pages": [
+    "overview",
+    "values",
+    "control-flow",
+    "scopes",
+    "arithmetic",
+    "memory-and-data",
+    "calling-go",
+    "ffi",
+    "abi",
+    "simd"
+  ]
+}

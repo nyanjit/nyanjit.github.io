@@ -1,0 +1,217 @@
+---
+title: Extensions
+description: The attributes, pragmas, headers and GNU extensions that NyanCC adds to C23, and which of them need a gnu language mode.
+---
+
+NyanCC extends C23 in two ways. The NyanCC extensions (clean-up and unwinding, `extern "Go"`, goroutines, signal-safety attributes) work in every mode. The GNU extensions that real-world code depends on work only in the GNU modes (`-std=gnu23`, `-std=gnu17`, `-std=gnu11`); the strict modes reject them. A program that uses an extension can ask for a diagnostic with `-pedantic-errors`, which turns the `nyancc-extension` warning into an error.
+
+## NyanCC extensions
+
+### Attributes
+
+Attributes use the standard `[[prefix::name]]` syntax. They can be built by the preprocessor, including by token pasting (`#define CLEANUP(f) [[nyancc::cleanup(f ## _impl)]]`). `__has_c_attribute(nyancc::name)` and `__has_attribute(name)` report whether an attribute is known. An unknown `nyancc::` or other vendor-prefixed attribute is ignored; an unknown unprefixed attribute is a constraint violation.
+
+| Attribute | Applies to | Meaning |
+|---|---|---|
+| `[[nyancc::cleanup(fn)]]` | automatic variables and function parameters | Call `fn(&object)` when the object's scope ends. Also spelled `[[gnu::cleanup(fn)]]` and `__attribute__((cleanup(fn)))`. |
+| `[[nyancc::defer]]` | a statement | Run the statement when the enclosing scope exits. |
+| `[[nyancc::scope]]` | a `for` statement | The loop is not a target of `break` and `continue`. Used by the `try` macro. |
+| `[[nyancc::go_abi]]` | function declarations | Compile the body as a managed Go function. `__attribute__((nyancc_go_abi))` is the GNU spelling. See [Go ABI functions](../go/go-abi.mdx). |
+| `[[nyancc::signal_handler]]`, `[[nyancc::async_signal_safe]]`, `[[nyancc::async_signal_unsafe]]` | function declarations | Inputs of the [signal-safety checks](./signal-safety.mdx). GNU spellings: `__attribute__((nyancc_signal_handler))`, `nyancc_async_signal_safe`, `nyancc_async_signal_unsafe`. |
+
+The first three are described in [Clean-up and unwinding](./cleanup-and-unwinding.mdx).
+
+### Linkage `extern "Go"`
+
+`extern "Go"` marks a function that Go code calls, or a Go function that C code calls:
+
+```c
+extern "Go" long twice(long x) { return 2 * x; }   // a definition: an entry for Go callers
+extern "Go" long host_fn(long);                     // a declaration: a call-out to Go
+```
+
+A marked definition becomes an entry in [Go assembly](../go/go-assembly.mdx), a [`.syso` package](../go/syso.mdx) or a JIT `Program`. A marked declaration with no definition calls a Go function supplied by the embedder. See the [Go interoperability overview](../go/overview.mdx).
+
+### Headers
+
+| Header | Provides |
+|---|---|
+| `<stdunwind.h>` | `try`, `catch`, `raise`, `reraise`, `unwind_tag`. [Clean-up and unwinding](./cleanup-and-unwinding.mdx). |
+| `<ucontext.h>` | `getcontext`, `setcontext`, `makecontext`, `swapcontext`. [setjmp and contexts](./setjmp-and-contexts.mdx). |
+| `<nyancc/go.h>` | Goroutines and channels for JIT programs. [Goroutines](../go/goroutines.mdx). |
+| `<nyancc/libc.h>` | Goroutine-friendly POSIX calls for `go_abi` functions. [libc emulation](../reference/libc-emulation.mdx). |
+| `<alloca.h>` | `alloca`, a built-in in the GNU modes; see [below](#alloca). |
+
+### Other behaviour
+
+- **Brace-delimited escapes.** `\u{1F600}`, `\x{41}` and `\o{101}` are accepted in character and string literals, with the `nyancc-extension` warning.
+- **`setjmp` contexts.** `setjmp` may appear in three more expression forms than the standard allows, because it is a built-in. See [setjmp and contexts](./setjmp-and-contexts.mdx#where-setjmp-may-appear).
+- **Values after `longjmp`.** Non-volatile locals keep the value they had when the jump happened, instead of becoming indeterminate (7.13.2.1p3).
+- **Reserved built-ins.** Names starting with `__nyancc_` (`__nyancc_alloca`, `__nyancc_setjmp`, `__nyancc_syscall`, ...) are the compiler's. They exist in every mode and may change; use the standard or GNU spellings.
+- **Pragmas.** `#pragma once` (keyed by path, not file identity), `#pragma pack(n)`, `pack()`, `pack(push, n)` and `pack(pop)`. `pack` also caps `_Alignas` and its state is global across included files. Other non-`STDC` pragmas (`message`, `omp`, `GCC diagnostic`, ...) are ignored without a diagnostic. See [Preprocessing](../guides/preprocessing.mdx).
+- **Warnings.** `try-unreachable-catch`, `function-pointer-to-void`, `nyancc-extension`, `async-signal-safe-unmatched` and `go-libc-unmatched` are NyanCC's own warning names, next to `cpp`, `deprecated-declarations`, `unused-result`, `backslash-newline-at-eof`, `pragmas`, `unknown-attribute` and `pointer-sign` (the last two in the GNU modes). Use `-Wno-<name>`, `-Werror=<name>` or `-w` as with gcc. Other `-W` options are accepted and ignored. See the [CLI reference](../reference/cli.mdx).
+
+## GNU extensions
+
+The GNU modes enable the GNU extensions that glibc's headers, the Linux uapi headers and large programs such as SQLite and PostgreSQL use. They do not define `__GNUC__` (see [`-fgnuc-version`](#claiming-a-gcc-version)) and do not change which headers are bundled. They also select glibc's default feature-test level for the POSIX names that the bundled headers declare; see [Headers and libc](../guides/headers-and-libc.mdx).
+
+| Extension | Notes |
+|---|---|
+| Named variadic macro parameters | `#define f(a, rest...)`. |
+| Alternate keywords | `__signed`, `__signed__`, `__const`, `__const__`, `__volatile`, `__volatile__`, `__inline`, `__inline__`, `__restrict`, `__restrict__`, `__typeof`, `__typeof__`, `__alignof`, `__alignof__`. `__extension__` is dropped. |
+| Zero-length arrays | `T x[0]` is treated as a flexible array member. |
+| Flexible-array structure as the last member | Allowed. Flexible array members are also allowed in unions and as the only member. |
+| Stray `;` between external declarations | Allowed. |
+| Function pointer to and from `void *` | Implicit conversion is accepted with the warning `function-pointer-to-void`. The strict modes make it an error. An explicit cast always works. |
+| Statement expressions | `({ ...; value; })`; see [below](#statement-expressions). |
+| Conditional with an omitted middle operand | `a ?: b` evaluates `a` once. |
+| Case ranges | `case 1 ... 3:`, compared as an unsigned range. |
+| Array range designators | `int a[8] = { [2 ... 5] = 7 };` (at most 65536 elements). |
+| Computed goto | `&&label` and `goto *expr;`; see [below](#computed-goto). |
+| Named arguments in calls | `diff(.right = 2, .left = 9)`; see [below](#named-arguments). |
+| `__auto_type`, `__label__` | Type inference and block-local labels. |
+| `void *` and function arithmetic | `p + 1` on a `void *` or function pointer counts bytes; `sizeof(void)` and `sizeof` of a function are 1. |
+| Empty structs and unions | Size 0, alignment 1. |
+| `return voidexpr;` | Allowed in a `void` function. |
+| `__int128_t`, `__uint128_t` | Layout-only types (16 bytes, 16-aligned); operations are rejected. |
+| Vector types | `__attribute__((vector_size(N)))`, with `__builtin_shuffle` and friends. See [SIMD and vector types](./simd.mdx). |
+| Inline assembly | Only the empty barrier forms and single-instruction hints; see [below](#inline-assembly). |
+| `alloca` and `__builtin_alloca*` | See [below](#alloca). |
+| `__builtin_*`, `__atomic_*`, `__sync_*`, `__has_builtin` | See [below](#built-ins). |
+
+GNU attribute syntax (`__attribute__((...))`) is available in every mode, not only in the GNU modes.
+
+### Claiming a gcc version
+
+Some headers choose their code path from `__GNUC__`. `-fgnuc-version=MAJOR[.MINOR[.PATCH]]` defines `__GNUC__`, `__GNUC_MINOR__`, `__GNUC_PATCHLEVEL__` and `__VERSION__` (`0` turns it off, the default). Only the macros change: NyanCC is not gcc, so a header that takes its gcc path then meets the extensions listed on this page, and fails with a diagnostic where one is missing.
+
+```sh
+nyancc -std=gnu23 -fgnuc-version=12.2 -c driver.c
+```
+
+A malformed version (empty, non-numeric, a field above 99, more than three fields, major 0) is a usage error. In Go, the field is `Config.GNUCVersion` (see `ParseGNUCVersion`) and `cparse.Features.GNUCVersion`.
+
+These compiler options exist for build systems that pass them and are accepted: `-fno-strict-aliasing` (NyanCC does no type-based alias analysis), `-fwrapv` (signed overflow wraps and is never exploited), `-fno-common` (a tentative definition is a definition), `-fno-delete-null-pointer-checks`, `-fno-PIE`, `-fPIE`, `-fno-pie`, `-fno-stack-protector`. `-Wno-pointer-sign` and the other named warnings work; unknown `-W` options are ignored.
+
+### Named arguments
+
+In the GNU modes a call can name its fixed arguments with the designator spelling. Positional arguments come first, the named ones follow in any order, and every parameter is supplied once.
+
+```c title="named.c"
+#include <stdio.h>
+
+int diff(int left, int right);
+int diff(int a, int b) { return a - b; }
+
+int main(void) {
+    printf("%d\n", diff(.right = 2, .left = 9));
+}
+```
+
+```text
+7
+```
+
+The names come from the first visible prototype that has parameter names (here `left` and `right`, not the definition's `a` and `b`). Only direct calls to declared functions can use labels. A variadic function can name its fixed parameters when it gets no variadic arguments. The strict modes reject the syntax with `named arguments require GNU mode`. Evaluation order is that of the equivalent positional call: labels add no sequencing.
+
+### Computed goto
+
+`&&label` takes the address of a label and `goto *expr;` jumps to one, so an interpreter can dispatch through a table:
+
+```c
+void *table[] = { &&op_add, &&op_halt };
+goto *table[pc];
+```
+
+NyanCC's label value is not a machine address. It is an index into the function's table of address-taken labels combined with a tag that identifies the function, so it can be stored in static tables, compared and cast to an integer, but not used as a code address (`(void (*)(void))&&l` is rejected). A `goto *` whose value matches no label of the function stops the program. Label addresses made by another function never match. Restrictions, each a compile error: outside the GNU modes, at file scope, in a function that has a clean-up object, a `defer` or a `try`, in a `defer` body, and in a function that has `goto *` but takes no `&&label`. At most 65535 labels per function may have their address taken.
+
+### Inline assembly
+
+There is no general inline assembly. `asm`, `__asm__` and `__asm` (with `volatile` and `inline`) are accepted in these forms:
+
+- An empty template. `asm volatile ("" ::: "memory")` is a compiler barrier. `asm ("" : "=r"(v) : "0"(v))` copies the tied input to the output (the optimizer can still see through it).
+- A single spin-wait or no-op instruction of the target, with no operands and at most a `"memory"` clobber: arm64 `isb`, `yield`, `nop`; amd64 and 386 `pause`, `rep; nop`, `nop`. The spelling of another architecture is an error naming the target.
+
+Any other template, `asm goto` and `asm` outside a function stop with `inline assembly is not supported`. An asm label after a declarator (`int f(void) __asm__("g");`, glibc's `__REDIRECT`) gives the link name of the entity.
+
+### Statement expressions
+
+`({ statement... expression; })` has the value of its last expression statement, converted as an rvalue (an array decays). When the block does not end in an expression statement the construct has type `void`.
+
+```c
+#define MAX(a, b) ({ typeof(a) _a = (a); typeof(b) _b = (b); _a > _b ? _a : _b; })
+```
+
+- It is allowed only inside a function and is never a constant expression.
+- It can appear anywhere an expression can: initializers, arguments, conditions, macro bodies, and operands of `sizeof` and `typeof` (not evaluated). Operands of `?:`, `&&` and `||` inside it are evaluated only when the operand is.
+- `break`, `continue`, `goto` and `return` may leave it. They run the clean-up attributes, `defer` statements and VLA releases of the scopes they leave. Jumping into it, by `goto` or by a `case` label outside, is an error.
+- The value is computed before the scope actions of the block run, so a clean-up cannot change it.
+- The type is that of the last expression only: `({ int a[3]; a; })` has type `int *`.
+
+### alloca
+
+In the GNU modes, `__builtin_alloca(size)`, `__builtin_alloca_with_align(size, bits)` and `__builtin_alloca_with_align_and_max(size, bits, max)` exist, and a direct call of `alloca` declared as an external function with no definition in the program is the built-in. The bundled `<alloca.h>` declares it, and `<stdlib.h>` includes it under glibc's rule for `__USE_MISC`. In the strict modes, `alloca` is an ordinary identifier, so you may define your own.
+
+The storage lives until the function returns and is freed on every exit: `return`, falling off the end, a `raise` or `-funwind-longjmp` through the function. A jump back (`goto`, a loop) allocates again, so a loop that calls `alloca` grows until the function returns.
+
+- The size is converted to `unsigned long` and evaluated once. A plain block is 16-byte aligned. `alloca(0)` returns a valid distinct pointer.
+- A failed allocation or an overflowing size stops the program (`abort`, or a trap in a freestanding image); it never returns null.
+- The address of the built-in cannot be taken.
+- Small blocks (the first 512 bytes of a function's `alloca` calls, and VLAs up to 256 bytes) live in the frame. Larger ones come from the heap allocator. A plain `longjmp`, `swapcontext` or thread exit that skips the function leaks a heap-backed block.
+- `free` on an `alloca` pointer is an error: the block may be heap-backed.
+
+### Built-ins
+
+`__has_builtin(name)` works in every mode and is 1 for the names below and for the `alloca` family in the GNU modes, and 0 otherwise. The strict modes report each spelling as an unknown identifier. Whatever gcc folds is folded at translation time here too, so those built-ins are integer constant expressions. Arguments are evaluated once, except where gcc does not evaluate them.
+
+| Group | Built-ins and behaviour |
+|---|---|
+| Hints | `__builtin_expect`, `__builtin_expect_with_probability` (the hint has no effect); `__builtin_assume_aligned` (returns the pointer); `__builtin_prefetch` (evaluates the pointer). |
+| Control | `__builtin_unreachable`, `__builtin_trap`. Hosted, both call `abort` and die with SIGABRT, not SIGILL. |
+| Queries | `__builtin_constant_p` (1 for folded constants and string literals only, so 0 for a parameter even if every caller passes a constant); `__builtin_choose_expr`; `__builtin_types_compatible_p`; `__builtin_offsetof`; `__builtin_object_size` (always gcc's "unknown" answer). |
+| Bit operations | `__builtin_clz`, `ctz`, `popcount`, `parity`, `ffs`, `clrsb` with the `l` and `ll` suffixes. `clz(0)` and `ctz(0)` give the operand width here. `__builtin_bswap16`, `32`, `64`. |
+| Overflow | `__builtin_add_overflow`, `sub_`, `mul_overflow`, the `_p` forms, and the typed `s`/`u` + `add`/`sub`/`mul` forms such as `__builtin_saddl_overflow`. Same lowering as `<stdckdint.h>`. |
+| Floating point | `__builtin_inf`, `huge_val`, `nan` and `nans` with the `f` and `l` suffixes (the payload string of `nan` is ignored); `__builtin_isnan`, `isinf`, `isinf_sign`, `isfinite`, `isnormal`, `signbit`, `fpclassify`, `isgreater` and the other comparison macros. The classification built-ins are macros over statement expressions: they work only inside functions and are not constant expressions. |
+| Varargs | `__builtin_va_list`, `va_start`, `va_arg`, `va_end`, `va_copy`, the same as the standard ones. |
+| Frames | `__builtin_frame_address(0)`, `__builtin_return_address(0)`. A level above 0 gives a null pointer. Not available in `[[nyancc::go_abi]]` functions. |
+| Library | `__builtin_memcpy`, `memmove`, `memset`, `memcmp`, `strlen`, `strcmp`, `strcpy`, `strcat`, `strchr`, `printf`, `puts`, `malloc`, `free`, `abs`, `fabs`, `sqrt`, `sin`, `cos`, `exp`, `log`, `pow`, `floor`, `ceil` and similar. Each calls the library function of the same name; nothing is inlined or folded. |
+| `__atomic_*` | `load`, `store`, `exchange`, `compare_exchange`, `fetch_*`, `*_fetch`, `test_and_set`, `clear`, `thread_fence`, `signal_fence`, `always_lock_free`, `is_lock_free`, with `__ATOMIC_*` macros (0 to 5). Objects of 1, 2, 4 and 8 bytes. |
+| `__sync_*` | `fetch_and_*`, `*_and_fetch`, `bool_compare_and_swap`, `val_compare_and_swap`, `lock_test_and_set`, `lock_release`, `synchronize`. Full barriers. |
+| Vector and CPU queries | `__builtin_shuffle`, `__builtin_shufflevector`, `__builtin_convertvector`, `__builtin_elementwise_*`, the implemented `__builtin_ia32_*` and NEON built-ins, and `__builtin_cpu_supports` on x86. See [SIMD and vector types](./simd.mdx). |
+
+Atomic semantics to know:
+
+- Every memory-order argument is evaluated and ignored: all operations are sequentially consistent, which satisfies every order. Invalid orders are not diagnosed.
+- The `weak` operand of `compare_exchange` is dropped; the exchange never fails spuriously.
+- Pointer arithmetic in `fetch_add` and friends is byte arithmetic, as in gcc, not scaled as in C11.
+- A 16-byte object is rejected (`16-byte atomic operations are not supported`).
+
+Not provided (an unknown-identifier error): `__int128` arithmetic, `__builtin_addc*`/`subc*`, `__builtin_clzg`/`ctzg`/`popcountg`, `__builtin_bit_cast`, `__builtin_launder`, `__builtin_FILE`/`LINE`/`FUNCTION`, `__builtin_setjmp`/`longjmp`, `__builtin___*_chk`, `__builtin_speculation_safe_value`, 16-byte atomics. Vector built-ins and `__builtin_ia32_*` names that are not implemented are rejected naming the built-in; see [SIMD and vector types](./simd.mdx).
+
+### GNU attributes
+
+`__attribute__((...))` and `__attribute` are accepted wherever `[[...]]` is, with or without `__name__` underscores, and map onto the same attribute model. `__has_attribute(name)` and `__has_c_attribute(gnu::name)` are 1 for exactly the attributes that NyanCC accepts or implements.
+
+| Attributes | Behaviour |
+|---|---|
+| `cleanup` | Understood. See [Clean-up and unwinding](./cleanup-and-unwinding.mdx). |
+| `deprecated`, `noreturn`, `unused`, `fallthrough` | Map to the standard attributes (`unused` to `maybe_unused`). |
+| `aligned(n)` | A power of two up to 65536 (no argument means 16) on objects, members and struct and union definitions; automatic objects up to 64. Refused on functions and where it would raise the alignment of a non-record typedef. |
+| `packed` | On struct and union definitions and members, bit-fields included, laid out as gcc does. Refused on typedefs. |
+| `mode(QI\|HI\|SI\|DI\|word\|pointer\|byte\|SF\|DF)` | The integer or float type of that size, on typedefs, objects and members. `TI` is refused. |
+| `vector_size(N)` | A vector type. See [SIMD and vector types](./simd.mdx). |
+| `section("name")` | On objects and functions, in object output only. Not usable on a function of a program that uses unwinding or `setjmp`. |
+| `weak`, `alias("target")` | ELF weak symbols, and a second symbol for a function or object defined in the same program. Refused on members, typedefs and automatic objects. |
+| `transparent_union` | For unions of pointers (glibc's `__SOCKADDR_ARG`). |
+| `used` | Accepted; every definition is emitted anyway. |
+| `noinline`, `always_inline`, `format`, `nonnull`, `const`, `pure`, `malloc`, `cold`, `hot`, `warn_unused_result`, `may_alias`, `returns_twice`, `unsequenced`, `reproducible`, `optimize`, `visibility`, `designated_init`, `nonstring`, `counted_by` and similar hints | Accepted and ignored. |
+| `constructor`, `destructor`, `ifunc`, `naked`, `weakref`, `tls_model`, `ms_abi`, `sysv_abi`, `regparm`, `scalar_storage_order` and similar | Rejected: `unsupported attribute 'constructor'; nyancc does not implement it`. They change linkage or the calling convention in ways NyanCC does not implement, so accepting them would miscompile. The `[[gnu::...]]` spelling is rejected the same way. |
+| Unknown GNU names | Ignored, with the `unknown-attribute` warning in the GNU modes. |
+
+An asm label (`__asm__("name")` after a declarator) sets the link name of an entity. It is refused on members, typedefs and automatic objects. `#pragma pack` still caps `alignas` and `aligned`.
+
+## See also
+
+- [C23 support](./c23.mdx) for the standard language and its gaps.
+- [Real-world code](./real-world.mdx) for which GNU extensions programs like PostgreSQL still miss.
+- [Implementation-defined behaviour](../reference/implementation-defined.mdx#j5-common-extensions) for the J.5 table.

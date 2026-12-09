@@ -1,0 +1,93 @@
+---
+title: Overview
+description: NyanCC is a C compiler written in Go, with C23 as its main dialect, that runs programs in process or writes native objects, executables and Go assembly.
+---
+
+NyanCC is a C compiler written in Go. Its main dialect is C23, and C17 and C11 are accepted too. Its command line follows `gcc` and `clang`, but by default it does something neither of them does: it compiles your program to machine code in memory and runs `main` inside the `nyancc` process. There is no `a.out` and no separate link step.
+
+```sh
+$ nyancc hello.c
+Hello from nyancc!
+```
+
+<Callout type="warn" title="Developer preview">
+The command line and the Go APIs can change during v0. NyanCC implements a large subset of C23 and the GNU extensions that real programs need; full conformance has not been verified. Programs run in process execute with the privileges of the `nyancc` process and are not sandboxed, so run trusted source only.
+</Callout>
+
+The same command line can also write files:
+
+| You want | You run | You get |
+|---|---|---|
+| To run a program now | `nyancc prog.c` | `main` runs in the `nyancc` process (JIT) |
+| A relocatable object | `nyancc -c prog.c` | `prog.o`, an ELF object (Mach-O or COFF for macOS and Windows targets) |
+| An executable | `nyancc -o prog prog.c` | an executable, linked by your system C compiler driver |
+| Preprocessed text | `nyancc -E prog.c` | tokens on standard output |
+| Go assembly for a Go package | `nyancc -emit-go-asm pkg prog.c` | Go assembly on standard output (`-emit-go-decl` writes the matching Go declarations) |
+| A Go package with `.syso` objects | `nyancc -emit-syso pkg dir prog.c` | a directory a Go build can import |
+
+## What it is good for
+
+- **Trying C quickly.** Running a source file takes a few tens of milliseconds for a small program, because nothing is written to disk and nothing is linked.
+- **Ordinary C builds.** `-c`, `-o`, `-D`, `-I`, `-M*`, `-Wl,...` and the other everyday options behave as they do in gcc. The [CLI reference](./reference/cli.mdx) lists what is honoured, ignored or rejected.
+- **Cross-compiling objects.** One binary produces ELF objects for arm64, amd64 and 386, Mach-O objects for macOS and COFF objects for Windows, without a cross toolchain. Linking still needs a driver for the target. See [Cross-compiling](./guides/cross-compiling.mdx).
+- **Configuration files.** A JSON or YAML file can hold the whole command line, so a project can keep its options in one place. See [Configuration files](./guides/configuration-files.mdx).
+- **C inside Go programs.** NyanCC can generate Go assembly or `.syso` files so a Go package calls C code without cgo, and its front end is a Go library. See [Go interoperability](./go/overview.mdx).
+
+## Language
+
+The default dialect is **C23** (`-std=c23`, or `c2x`). `-std=gnu23` adds the GNU extensions that glibc's headers and real-world programs need. C17 and C11 are available as `-std=c17` and `-std=c11` (and `gnu17` and `gnu11`), which make the C23-only keywords ordinary identifiers and set `__STDC_VERSION__` to the older value. C99, C89 and `-ansi` are rejected with an error rather than approximated.
+
+On top of the standard, NyanCC adds a few features of its own for resource management and Go interoperability: `cleanup` attributes, `defer`, `try`/`raise` unwinding, goroutines and channels. They are described in [Language](./language/c23.mdx) and exist only in NyanCC.
+
+## Targets
+
+The in-process run uses the host architecture (amd64 or arm64, on Linux, and on macOS with Clang installed). The target of a file is chosen with `-target`.
+
+| Target | `-c` objects | `-o` executables | Go assembly and `.syso` |
+|---|---|---|---|
+| Linux arm64 | yes | yes | yes |
+| Linux amd64 | yes | yes | yes |
+| Linux 386 | yes | yes (hosted needs an i386 glibc toolchain) | yes |
+| macOS arm64, amd64 | yes (Mach-O) | yes (needs Clang and a macOS SDK) | no |
+| Windows arm64, amd64 | yes (COFF) | yes (needs Clang and a Windows SDK, or `lld-link` with `-nostdlib`) | no |
+| Linux riscv64, loong64, ppc64le | no | no | no (only `-E` and `-emit-raw`) |
+
+See [Cross-compiling](./guides/cross-compiling.mdx) and [Platforms and limitations](./reference/platforms.mdx) for the details, and [NyanJIT platforms](/nyanjit/reference/platforms) for what the code generator supports.
+
+## Relationship to NyanJIT
+
+NyanCC is a front end. It reads C, checks it, and describes each function to **NyanJIT**, a Go library that turns an architecture-neutral IR into machine code for six architectures. NyanJIT does the instruction selection, register allocation and encoding, and describes each frame so unwinders can walk it. NyanCC does the preprocessor, the parser, the type system, the object writers (ELF, Mach-O and COFF), the C library pieces it bundles, and the calling-convention glue.
+
+The consequences for users: NyanCC has one optimisation level (`-O0` to `-O3` are accepted and ignored) and it emits no debug information (`-g` is ignored). Block placement can be tuned with an opt-in [profile](./guides/profile-guided-placement.mdx) on Linux arm64. To build NyanCC, see [Installation](./installation.mdx).
+
+## Where to go next
+
+<Cards>
+  <Card title="Installation" href="/nyancc/installation">
+    Build `nyancc` from source and check the result.
+  </Card>
+  <Card title="Quick start" href="/nyancc/quick-start">
+    Run, compile and preprocess a first program.
+  </Card>
+  <Card title="Running programs" href="/nyancc/guides/running-programs">
+    Arguments, exit status, standard input and what runs in process.
+  </Card>
+  <Card title="Objects and executables" href="/nyancc/guides/objects-and-executables">
+    Produce `.o` files and linked Linux executables.
+  </Card>
+  <Card title="Headers and libc" href="/nyancc/guides/headers-and-libc">
+    Bundled headers, glibc's headers and feature test macros.
+  </Card>
+  <Card title="The C language in NyanCC" href="/nyancc/language/c23">
+    C23 support and NyanCC's own extensions.
+  </Card>
+  <Card title="Go interoperability" href="/nyancc/go/overview">
+    Go assembly, `.syso` packages and the front-end library.
+  </Card>
+  <Card title="CLI reference" href="/nyancc/reference/cli">
+    Every option and its status.
+  </Card>
+  <Card title="Platforms and limitations" href="/nyancc/reference/platforms">
+    What works on each host and target, and what does not.
+  </Card>
+</Cards>

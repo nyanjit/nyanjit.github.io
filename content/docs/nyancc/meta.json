@@ -1,0 +1,19 @@
+{
+  "title": "nyancc",
+  "description": "A C23 compiler built on NyanJIT",
+  "icon": "FileCode",
+  "root": true,
+  "pages": [
+    "index",
+    "installation",
+    "quick-start",
+    "---Guides---",
+    "...guides",
+    "---C language---",
+    "...language",
+    "---Go interoperability---",
+    "...go",
+    "---Reference---",
+    "...reference"
+  ]
+}

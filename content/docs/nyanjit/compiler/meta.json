@@ -1,0 +1,15 @@
+{
+  "title": "Compiling",
+  "pages": [
+    "overview",
+    "targets",
+    "lowering",
+    "listings",
+    "symbols-and-errors",
+    "tiers",
+    "tuning",
+    "optimizer",
+    "sealed-programs",
+    "hardening"
+  ]
+}

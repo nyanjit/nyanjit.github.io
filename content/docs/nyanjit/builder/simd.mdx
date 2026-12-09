@@ -1,0 +1,204 @@
+---
+title: SIMD
+description: Portable vectors and masks in the NyanJIT Builder, and how they lower to SSE2, NEON, LSX and VSX.
+---
+
+A program picks a fixed vector shape. NyanJIT lowers that shape for the selected target and CPU features without exposing register widths or addressing modes in the Builder. The same program runs with native vector instructions where the target has them and with scalar lanes where it does not.
+
+## Vector and mask types
+
+`ir.Type` distinguishes scalars, vectors and boolean masks:
+
+| Constructor | Type |
+| --- | --- |
+| `ir.Vec(lanes, laneBits)` | A vector of at least two lanes of 8, 16, 32 or 64 bits, up to 512 bits in total. |
+| `ir.Mask(lanes)` | A mask of 2 to 64 boolean lanes. |
+| `ir.Scalar(bits)` | A scalar of 8, 16, 32, 64 or 128 bits. |
+
+`Value.Bits()` returns the total width (a `uint16`), and `value.Type().LaneBits` the width of one lane. A 128-bit scalar is not a vector of two 64-bit lanes.
+
+A vector holds untyped lane bit patterns. The operation decides how to read them: `Add` treats each lane as a wrapping integer, `FAdd` as a float.
+
+Vectors enter and leave functions through memory. `Param`, `Return` and calls keep their scalar ABI, so pass a pointer and use `VLoad` and `VStore`.
+
+## A first example
+
+This function adds two arrays of four `uint32` values:
+
+```go
+b := nyanjit.NewBuilder()
+dst, a, c := b.ParamNative(), b.ParamNative(), b.ParamNative()
+t := ir.Vec(4, 32)
+b.VStore(dst, b.Add(b.VLoad(t, a), b.VLoad(t, c)))
+b.Return(b.Literal(0))
+program, err := b.Finish()
+if err != nil { log.Fatal(err) }
+
+code, err := nyanjit.Compile(program, compile.TargetSpec{}, compile.Func{ABI: abi.C})
+if err != nil { log.Fatal(err) }
+defer code.Close()
+
+A := [4]uint32{1, 2, 3, 4}
+B := [4]uint32{10, 20, 30, 40}
+var D [4]uint32
+_, err = code.Call(execution.Words(&D, &A, &B)...)
+// D == [11 22 33 44]
+```
+
+`VLoad` and `VStore` accept unaligned addresses, and lane zero is always at the lowest address. On amd64 this is `MOVDQU` and `PADDD` (SSE2); on arm64 it is `LDR Q`, a vector `ADD` and `STR Q`.
+
+## Operations
+
+Matching vectors use the ordinary integer arithmetic, bitwise, shift and rotation methods (`Add`, `Sub`, `Mul`, `And`, `Or`, `Xor`, `ShiftLeft`, `RotateRight` and so on). The operands must have identical types. Integer sums wrap independently per lane, with no cross-lane carry.
+
+| Group | Methods |
+| --- | --- |
+| Memory | `VLoad(t, address)`, `VStore(address, v)` |
+| Creation | `Splat(t, scalar)`, `ConstVector(t, bytes)` (lane zero first, each lane little-endian) |
+| Lanes | `ExtractLane(v, i)`, `InsertLane(v, i, scalar)` |
+| Rearrangement | `ShuffleLanes(x, y, lanes)`, `BroadcastLane(v, i)` |
+| Widening and narrowing | `WidenLanes`, `WidenLanesSigned`, `WidenHalfLanes(v, high)`, `WidenHalfLanesSigned`, `NarrowLanesSigned(x, y)`, `NarrowLanesUnsigned(x, y)` |
+| Reinterpretation | `Reinterpret(t, v)` views a vector as another type of the same total width |
+| Minimum and maximum | `MinSigned`, `MinUnsigned`, `MaxSigned`, `MaxUnsigned` (scalars and integer lanes) |
+| Floating point lanes | `FAdd`, `FSub`, `FMul`, `FDiv`, `FSqrt`, `FMin`, `FMax`, the integer conversions at the lane width |
+| Polynomial | `CarrylessMul(x, y, xLane, yLane)` |
+| Estimates and register clears | `Intrinsic(intrinsic.RCPPS, x)`, `Intrinsic(intrinsic.RSQRTPS, x)`, `VZeroUpper()`, `VZeroAll()` |
+| Comparison and masks | `VCompare`, `VFCompare`, `MaskBits`, `MaskVector`, `SelectLanes` |
+
+Details that matter:
+
+- **Shifts and rotations.** An oversized logical shift gives zero and an oversized arithmetic right shift fills with the sign bit. A rotation count is taken modulo the lane width. Value-count shifts accept a scalar unsigned count applied to every lane, or a matching vector of per-lane counts.
+- **Shuffles.** `ShuffleLanes(x, y, lanes)` returns the vector whose lane `i` is lane `lanes[i]` of the concatenation of `x` and `y`. Each entry must be below twice the lane count. `BroadcastLane` repeats one lane of a single input.
+- **Constants and masks are copied.** `ConstVector` copies its input bytes and `ShuffleLanes` records its own copy of the lane indices, so you may reuse either slice as soon as the call returns.
+- **Widening.** `WidenLanes(v)` zero-extends every lane to twice its width, keeping the lane count, so the total width doubles (at most 512 bits). `WidenHalfLanes(v, high)` extends one half of the lanes, so the lane count halves. The `Signed` forms sign-extend.
+- **Narrowing.** `NarrowLanesSigned(x, y)` narrows two vectors with 16-, 32- or 64-bit lanes into one with twice the lanes at half the width, saturating to the signed range.
+- **Scalar predicates reject vectors.** `Compare`, `IsZero` and friends take scalars only. Use `VCompare` followed by `MaskBits` and a scalar predicate.
+
+### Comparisons and masks
+
+`VCompare(x, cond, y)` compares matching integer vectors lane by lane and returns a `VMask`. `VFCompare` does the same for float lanes (32- or 64-bit) with an IEEE 754 condition. A mask can be turned into a scalar, a vector, or a selector:
+
+| Method | Result |
+| --- | --- |
+| `MaskBits(m)` | A scalar in which bit `i` is lane `i`, in the smallest width that fits. |
+| `MaskVector(t, m)` | A vector of type `t` with all-ones lanes where the mask is true. |
+| `SelectLanes(m, a, b)` | Lane by lane, `a` where the mask is true, otherwise `b`. |
+
+This function finds where a byte occurs in a block of 16 bytes:
+
+```go
+b := nyanjit.NewBuilder()
+p, needle := b.ParamNative(), b.ParamBits(8)
+t := ir.Vec(16, 8)
+m := b.VCompare(b.VLoad(t, p), ir.BranchEqual, b.Splat(t, needle))
+b.Return(b.CastNative(b.MaskBits(m)))
+```
+
+Called with `"hello, nyanjit!!"` and `'n'`, it returns `0b10010000000`: bits 7 and 10 are set, the offsets of the two `n` characters. On amd64 the comparison is `PCMPEQB` and `PMOVMSKB`; on arm64 it is `CMEQ` and an expanded bit extraction.
+
+A float-lane minimum with `VFCompare` and `SelectLanes`:
+
+```go
+t := ir.Vec(4, 32)
+x, y := b.VLoad(t, a), b.VLoad(t, c)
+m := b.VFCompare(x, ir.FloatLess, y)
+b.VStore(dst, b.SelectLanes(m, x, y))
+```
+
+### Carryless multiplication
+
+`CarrylessMul(x, y, xLane, yLane)` multiplies selected 64-bit polynomials without carry or reduction. Both vectors must have the same type with an even number of 64-bit lanes. `xLane` and `yLane` pick lane 0 or 1 within every 128-bit chunk, and each output chunk holds the product's low and high words. For example, `0b101 * 0b11` is `0b1111`. It lowers natively with `pclmulqdq` on x86 and `pmull` on arm64, and otherwise expands to scalar shifts, ANDs and XORs: about 500 scalar instructions per operation, and `compile.ErrBackendLimit` once a program's expansion grows beyond the compiler's budget. The method is the [intrinsic](./arithmetic.mdx#inline-functions) `intrinsic.VCarrylessMul(xLane, yLane)`, and `b.Intrinsic(intrinsic.VCarrylessMul(0, 1), x, y)` is the same operation. Both selectors must be 0 or 1.
+
+### Packed estimates and register clears
+
+`b.Intrinsic(intrinsic.RCPPS, x)` and `b.Intrinsic(intrinsic.RSQRTPS, x)` compute lane-wise reciprocal and reciprocal square root estimates of an `ir.Vec(4, 32)` or `ir.Vec(8, 32)` float vector. On amd64 each 128-bit piece is one SSE instruction, with no AVX or YMM allocation. Other targets and scalar paths use an integer computation that gives the same portable result. The relative error is at most 1.5 times 2^-12 for normal finite inputs with normal results, so do not use them when correctly rounded division is required. Zero and subnormal inputs give a signed infinity, and NaNs are quieted.
+
+`VZeroUpper()` clears the bits above bit 127 of amd64 vector registers 0 to 15, and `VZeroAll()` clears the registers entirely. Both need an amd64 target with AVX enabled, so give an object-code target the CPU explicitly:
+
+```go
+spec := compile.TargetSpec{
+	Architecture: "amd64",
+	CPU:          abi.CPUProfile{Extensions: []string{"avx"}},
+}
+```
+
+The clears execute in program order and produce no value. They are neither memory fences nor secure erasure of logical values: live values survive, including through spills. `VZeroAll` reports XMM0 to XMM15 in `Report.ClobberedFPRegisters()`. Other targets reject them with `compile.ErrUnsupported`.
+
+## Vectors in variables
+
+Vectors and masks cross blocks by dominance or through variables, like scalars. A mask is stored as `b.Var(m.Value())` and read back with `b.Get(v).Mask()`:
+
+```go
+dst, a, n := b.ParamNative(), b.ParamNative(), b.ParamNative()
+t := ir.Vec(4, 32)
+acc := b.Var(b.Splat(t, b.ConstBits(32, 0)))
+p, left := b.Var(a), b.Var(n)
+loop, done := b.NewLabel(), b.NewLabel()
+b.Bind(loop)
+b.Branch(b.IsZero(b.Get(left)), done)
+b.Set(acc, b.Add(b.Get(acc), b.VLoad(t, b.Get(p))))
+b.Set(p, b.Add(b.Get(p), b.ConstNative(16)))
+b.Set(left, b.Sub(b.Get(left), b.ConstNative(1)))
+b.Jump(loop)
+b.Bind(done)
+b.VStore(dst, b.Get(acc))
+b.Return(b.ConstNative(0))
+```
+
+With twelve consecutive `uint32` values `0..11` and `n = 3`, this stores `[12 15 18 21]`. The baseline engine keeps vectors of whole 128-bit pieces native across blocks and in variables. Masks there, and every vector in the control-flow programs of the SSA pipeline, become scalar lanes. See [Tiers](../compiler/tiers.mdx).
+
+## Target support and policy
+
+Native 128-bit lowering uses:
+
+| Target | Native vector support |
+| --- | --- |
+| amd64 | SSE2, with optional `pclmulqdq` |
+| 386 | SSE2 (required), with optional `pclmulqdq`; wider shapes split |
+| arm64 | NEON, with optional `pmull` |
+| loong64 | Optional 128-bit LSX; LASX profiles imply LSX, but no 256-bit LASX is emitted |
+| ppc64le | VSX and VMX (POWER8 and later) through the baseline engine, at both tiers |
+| riscv64 | Scalar lanes |
+
+Wider vectors are split into 128-bit chunks, and operations without a native form on a target use scalar lanes.
+
+`TargetSpec.Vectors` selects the vector policy:
+
+| Policy | Meaning |
+| --- | --- |
+| `compile.VectorsAuto()` (the zero value) | Use the baseline SIMD the host or explicit target supports. |
+| `compile.VectorsOff()` | Scalar lanes only. Useful for testing. |
+| `compile.VectorsRequire("pclmulqdq")`, `VectorsRequire("lsx")`, ... | Require the extensions, which become part of the CPU contract. `NewTarget` fails with `ErrCPUUnsupported` when an explicit CPU profile lacks them, and native templates fail when the host does. |
+
+`VectorsRequire` accepts `sse2` and `pclmulqdq` on amd64 and 386, `neon` and `pmull` on arm64, `lsx` and `lasx` on loong64, and `vsx` on ppc64le. For example, requiring `pclmulqdq` for riscv64 makes `NewTarget` return an error. `target.Vectors()` returns a `compile.VectorInfo` with `PreferredBits` (128 when SIMD is enabled, 0 otherwise) and the enabled `Features`; on an arm64 host it is `128` and `[neon pmull]`.
+
+### Checking what was generated
+
+Each vector operation appears in `Unit.Report().VectorOperations()` with its IR position, type and lowering class:
+
+| Class | Meaning |
+| --- | --- |
+| `Native` | A direct target vector operation. |
+| `Expanded` | Several vector or bit-manipulation instructions implement one operation. |
+| `Split` | A wide vector is divided into native 128-bit chunks. |
+| `Scalarized` | Lane arithmetic is performed with scalar operations. |
+
+The report also names register clobbers and spill storage. A feature query on the target is an estimate; the report reflects the final lowering. For the 4-lane add above on arm64 every operation is `Native`; with `compile.VectorsOff()` every one is `Scalarized`.
+
+### Target notes
+
+- **386.** Integer SIMD and scalar floating point share five XMM homes (XMM3 to XMM7), and vector spills occupy 16 bytes.
+- **x86 shuffles.** SSE2 has no general byte shuffle (`PSHUFB` needs SSSE3). An 8- or 16-bit shuffle that is not a broadcast, a `PUNPCK*` interleave, a `PSHUFLW`/`PSHUFHW` word pattern or a wider-lane shuffle is built lane by lane. NEON (`TBL`) and LSX (`vshuf.b`) shuffle any 128-bit pattern.
+- **arm64.** `pmull` (FEAT_PMULL) enables carryless multiplication with `PMULL` and `PMULL2`, and implies `neon`.
+- **loong64.** LSX supports 128-bit integer lanes, full-count shifts and rotates, and byte masks. It shares sixteen f8 to f23 homes with scalar floating point and spills complete vectors across C and Go calls. An explicit CPU profile must include LSX.
+- **ppc64le.** The baseline engine lowers vectors natively at both tiers with the default vector policy. `compile.TierOptimized` keeps a program on that engine when it has a native piece, since the SSA pipeline scalarizes ppc64le vectors. The engine keeps vectors in the VMX registers v3 to v19 and spills them before calls. POWER8 loads and stores swap doublewords (`lxvd2x`, `xxswapd`), POWER9 uses `lxvx` and `stxvx`, and POWER10 multiplies 64-bit lanes (`vmulld`).
+
+Native vector values are preserved across C and Go calls and system calls by spilling when needed, and that spill space counts against the frame budget. A larger `Stack.BytesAvailable` does not raise the managed-frame limit, so vector-heavy Go-managed functions may return `compile.ErrBackendLimit`.
+
+## Example: SHA-256 with SIMD lanes
+
+The [sha256 example](../examples.mdx#sha256) runs four independent compressions in the four lanes of `ir.Vec(4, 32)`. Go handles padding and iteration, the Builder emits all 64 rounds as straight-line vector code, and rotations and shifts lower to native instructions where the target has them.
+
+## Next
+
+[Calling generated code from Go](../calling-from-go.mdx) covers how to pass the buffers these programs work on.

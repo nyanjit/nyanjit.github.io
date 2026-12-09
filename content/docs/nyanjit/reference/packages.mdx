@@ -1,0 +1,78 @@
+---
+title: Packages
+description: The package map of NyanJIT, with import paths, roles and layering rules.
+---
+
+NyanJIT is two Go modules in one repository. The main module, `github.com/nyanjit/nyanjit`, holds the Builder, the IR and the compiler. The `backend` module, `github.com/nyanjit/nyanjit/backend`, holds the lower layers (ABIs and CPU profiles, encoders, the machine instruction stream, register allocation and executable memory). The backend module does not depend on NyanJIT's IR.
+
+Everything shared between packages is a designed public API, and there are no `internal/` packages. The exported API is not stable yet: NyanJIT is not published as a tagged release. Construct exported structs with keyed fields, because field order is not part of the API. `go vet` flags unkeyed literals of imported structs.
+
+Most programs import only `nyanjit`, `compile`, and a few packages from `backend`:
+
+```go
+import (
+    "github.com/nyanjit/nyanjit"
+    "github.com/nyanjit/nyanjit/backend/abi"
+    "github.com/nyanjit/nyanjit/compile"
+)
+```
+
+## Main module
+
+| Import path | Role |
+|---|---|
+| `github.com/nyanjit/nyanjit` | `Builder` (with `Value`, `Var`, `Label`, `Predicate`, `VMask`), `Data` views for struct, array and slice parameters and for captured Go memory (`ValueCell`, `SliceCell`), and the one-shot `Compile`. |
+| `github.com/nyanjit/nyanjit/builder` | The Builder's implementation, returning an error from each operation instead of deferring it to `Finish`. |
+| `github.com/nyanjit/nyanjit/ir` | The IR, its specification and validation. Also `SealedProgram` and `Analysis`, plus `ProgramBuilder` for front ends that emit IR directly. See the [IR specification](./ir/index.mdx). |
+| `github.com/nyanjit/nyanjit/compile` | `NewTarget`, `Target`, `Func`, `Lower`, `Unit` and `Emitter`: lowering NyanJIT IR to native code. |
+| `github.com/nyanjit/nyanjit/opt` | Optional IR-to-IR passes that run before compilation, such as `SharedPredicates`. The compiler runs none of them by default. See [Optimizer](../compiler/optimizer.mdx). |
+| `github.com/nyanjit/nyanjit/foreign` | C ABI functions and Go callbacks as targets for generated calls: `New`, `RegisterCallback`, `Call` and `Wrap`. Callbacks are NyanJIT's own stubs. See [FFI and system calls](../builder/ffi.mdx). |
+| `github.com/nyanjit/nyanjit/instrument/...` | Instrumentation only: `workload` (benchmark programs), `abicheck` (checks that callee-saved registers survive), `irinterp` (reference interpreter), `irconform` (conformance suite) and `jitbench` (comparison harnesses). Production code must not import these packages. |
+
+## Backend module
+
+| Import path | Role |
+|---|---|
+| `github.com/nyanjit/nyanjit/backend` | Vocabulary the lower layers share: physical register identities and sets, register classes, the errors lowering reports (`ErrInvalidFunction`, `ErrBackendLimit`) and `Finalizers`. |
+| `github.com/nyanjit/nyanjit/backend/op` | Operation vocabulary: opcodes, conditions, byte orders. `ir` re-exports it under the same names. |
+| `github.com/nyanjit/nyanjit/backend/intrinsic` | Function IDs for inline operations: scalar math, sign operations, carryless multiplication, packed estimates and crypto primitives. See [Inline functions](../builder/arithmetic.mdx#inline-functions). |
+| `github.com/nyanjit/nyanjit/backend/abi` | Calling conventions, call effects, signatures, CPU profiles, stack policies and emission reports. |
+| `github.com/nyanjit/nyanjit/backend/target/...` | Per-ISA register files, policies, assemblers (bytes and text), sizes and Go frames, in `amd64`, `i386`, `arm64`, `riscv64`, `ppc64` (ppc64le) and `loong64`. |
+| `github.com/nyanjit/nyanjit/backend/machine` | IR-independent machine instruction stream: labels, layout, branch relaxation, literal pools, relocations. |
+| `github.com/nyanjit/nyanjit/backend/sequence` | Target-independent instruction sequences built from machine primitives: the resume-record `Checkpoint`, `CheckpointStart` and `Resume`. |
+| `github.com/nyanjit/nyanjit/backend/regalloc` | Register allocation: the `Allocator` protocol (`Batch`, `Online`, `Verify`), the client-driven `Residency` and their primitives. |
+| `github.com/nyanjit/nyanjit/backend/execution` | Executable memory, `Template`, `Arena`, `Bind`, `Code`, typed Go function views. |
+| `github.com/nyanjit/nyanjit/backend/goregister` | Go runtime frame registration. |
+| `github.com/nyanjit/nyanjit/backend/cpuprofile` | Host ISA feature detection. See [CPU profiles](./cpu-profiles.mdx). |
+
+You can use the backend module on its own. See [Backend module](../advanced/backend-module.mdx).
+
+## Layering
+
+Each package imports only packages below it:
+
+```text
+foreign                           helpers built on the Builder
+nyanjit (root)                    Builder and Compile
+builder                           the Builder's implementation
+compile                           NewTarget, Lower, Unit, Emitter; selection from IR into machine instructions
+ir                                sealed programs and their analyses
+──────────────────────────────── backend module ────────────────────────────────
+cpuprofile                        host ISA feature discovery
+execution                         executable memory and the call boundary
+target/amd64 … target/riscv64     per-architecture policy, sizes, assemblers and Go frames
+sequence                          instruction sequences composed from machine primitives
+machine                           selected instructions, the stream and its layout
+abi, regalloc, goregister         ABIs and reports, register allocation, Go runtime registration
+intrinsic                         inline-function IDs
+op                                operation vocabulary: opcodes, conditions, byte orders
+```
+
+- The main module requires `backend`. `backend` never imports NyanJIT's IR, Builder or compiler, and `backend/go.mod` does not require the main module. A test checks both on every Linux target, test files included.
+- `ir` re-exports the source operations of the `op` vocabulary under the same names (`ir.OpAdd` is `op.OpAdd`), so IR code does not import `op`.
+- The `instrument/` packages sit outside the stack. They may import anything, and only tests, benchmarks, examples and other `instrument/` packages may import them.
+- Neither module has a tagged release yet, and the root module reaches `backend` through a `replace` directive that other modules ignore. Use a local checkout, as [Getting started](../getting-started.mdx#install) describes. `backend` lives in the `backend` directory of the same repository.
+
+## Other modules in the repository
+
+`examples/snake_termbox` is a separate module that keeps `termbox-go` out of the library module. See [Examples](../examples.mdx).

@@ -1,0 +1,19 @@
+{
+  "title": "IR specification",
+  "pages": [
+    "index",
+    "types",
+    "signatures",
+    "integer",
+    "floating-point",
+    "memory",
+    "calls",
+    "vectors",
+    "scopes-and-variables",
+    "control-flow",
+    "predicates",
+    "runtime-operations",
+    "effects-and-validation",
+    "limits"
+  ]
+}

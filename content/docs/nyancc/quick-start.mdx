@@ -1,0 +1,138 @@
+---
+title: Quick start
+description: Run a C program in process, then write an object, a Linux executable and preprocessed output from the same source.
+---
+
+This page assumes `nyancc` is on your path ([Installation](./installation.mdx)). The commands use a Linux host. Save this as `hello.c`:
+
+```c title="hello.c"
+#include <stdio.h>
+
+#ifndef GREETING
+#define GREETING "Hello"
+#endif
+
+int main(int argc, char **argv) {
+    const char *name = argc > 1 ? argv[1] : "world";
+    printf(GREETING ", %s!\n", name);
+    return 0;
+}
+```
+
+## Run it
+
+Without `-c`, `-o` or `-E`, NyanCC compiles the file in memory and calls `main` in its own process:
+
+```sh
+$ nyancc hello.c
+Hello, world!
+```
+
+Everything after `--` becomes `argv[1]` onwards. `argv[0]` is the path of the first source file:
+
+```sh
+$ nyancc hello.c -- nyan
+Hello, nyan!
+```
+
+The exit status of `nyancc` is the status of your program, so `nyancc prog.c; echo $?` behaves as you would expect. [Running programs](./guides/running-programs.mdx) covers arguments, standard input and failure modes.
+
+## Define macros
+
+`-D`, `-U`, `-I` and the other preprocessor options work as in gcc:
+
+```sh
+$ nyancc -DGREETING='"Hi"' hello.c -- nyan
+Hi, nyan!
+```
+
+## Write an object
+
+`-c` writes `hello.o` in the current directory, an ELF relocatable object for the host:
+
+```sh
+$ nyancc -c hello.c
+$ file hello.o
+hello.o: ELF 64-bit LSB relocatable, ARM aarch64, version 1 (SYSV), not stripped
+```
+
+Use `-o name.o` to choose another file name, or `-o -` to write the object to standard output. Add `-target amd64` (or `arm64`, `386`) to write an object for another architecture, or a triple such as `-target arm64-apple-darwin` or `-target x86_64-pc-windows-msvc` for a Mach-O or COFF object; see [Cross-compiling](./guides/cross-compiling.mdx).
+
+## Build an executable
+
+`-o` without `-c` compiles and links an executable with your system C compiler driver:
+
+```sh
+$ nyancc -o hello hello.c
+$ ./hello nyan
+Hello, nyan!
+```
+
+[Objects and executables](./guides/objects-and-executables.mdx) covers linker options, libraries and freestanding programs.
+
+## Preprocess
+
+`-E` prints the program after preprocessing. Given this file:
+
+```c title="macro.c"
+#define SQUARE(x) ((x) * (x))
+
+int area(int side) {
+    return SQUARE(side + 1);
+}
+```
+
+```sh
+$ nyancc -E macro.c
+int area(int side) {
+return ( ( side + 1 ) * ( side + 1 ) ) ;
+}
+```
+
+The output has no line markers and puts a space between tokens, much like `gcc -E -P`. It is meant for reading, not for feeding to another compiler. See [Preprocessing](./guides/preprocessing.mdx).
+
+## Keep options in a file
+
+Once a command line grows, put it in a configuration file. `-config` reads a JSON or YAML file that spells the same options as data:
+
+```yaml title="nyancc.yaml"
+std: gnu23
+D: {GREETING: '"Hi"'}
+inputs: [hello.c]
+program_args: [nyan]
+```
+
+```sh
+$ nyancc -config nyancc.yaml
+Hi, nyan!
+```
+
+See [Configuration files](./guides/configuration-files.mdx).
+
+## Syntax errors
+
+Compile errors go to standard error, name the file, line and column, and give exit status 1. Nothing runs and no file is written:
+
+```sh
+$ echo 'int main(void) { return 1 +; }' > bad.c
+$ nyancc bad.c
+nyancc: bad.c:1:28: integer function: expected an expression, got ";"
+$ echo $?
+1
+```
+
+Diagnostics and `__FILE__` use the path you gave, as in gcc.
+
+## Next steps
+
+<Cards>
+  <Card title="Running programs" href="/nyancc/guides/running-programs">
+    What the in-process mode does and does not support.
+  </Card>
+  <Card title="Headers and libc" href="/nyancc/guides/headers-and-libc">
+    Which headers are bundled and how to use glibc's.
+  </Card>
+  <Card title="CLI reference" href="/nyancc/reference/cli">
+    Every option.
+  </Card>
+</Cards>

@@ -1,0 +1,4 @@
+{
+  "title": "Guides",
+  "pages": ["cuda-and-rocm", "kv-cache", "verification", "benchmarking"]
+}

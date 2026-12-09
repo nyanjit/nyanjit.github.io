@@ -1,0 +1,140 @@
+---
+title: Compilation tiers
+description: Choose between the baseline engine and the optimized tier, and what each costs and gives.
+---
+
+NyanJIT has two compilation tiers behind one Builder API. You choose one with `compile.TargetSpec.Tier`:
+
+```go
+target, err := compile.NewTarget(compile.TargetSpec{Tier: compile.TierBaseline})
+```
+
+| Tier | Value | What it does |
+| --- | --- | --- |
+| `compile.TierOptimized` | Zero value | Lowers with the baseline engine first. Programs the engine cannot take, and most straight-line programs with vector operations, go to the SSA pipeline instead. |
+| `compile.TierBaseline` | | The baseline engine alone. |
+
+The **baseline engine** builds no SSA. It records the function in a compact form, computes liveness once, then allocates registers and encodes in one forward pass. Its code keeps variables in registers where it can. The **SSA pipeline** builds SSA IR, promotes `Var`s to SSA values and allocates registers for the whole function.
+
+Both tiers exist for amd64, arm64, 386, riscv64, loong64 and ppc64le. `NewTarget` returns an error matching `compile.ErrUnsupported` for `TierBaseline` on any other architecture.
+
+## What stays the same
+
+- Both tiers accept the same programs and compute the same results. They share the semantics of values, scopes, `Var`s and operations.
+- Both support `ContextGoManaged` and [hardening](./hardening.mdx) with the same guarantees, subject to target restrictions.
+- Both return a `*compile.Unit` with `Report`, `Listing` and `Template`.
+- Both tiers let a [Stream](./lowering.mdx#streams) lower a block at a time.
+
+What differs is the generated code, the compile time and the backend limits. Reports describe the actual code, and byte-identical output between tiers is not promised.
+
+## Selecting a tier
+
+Bind a Builder to a target, and the same generator code runs at either tier:
+
+```go
+func generate(b *nyanjit.Builder) {
+	x := b.ParamNative()
+	b.Return(b.Add(x, b.ConstNative(1)))
+}
+
+for _, tier := range []compile.Tier{compile.TierBaseline, compile.TierOptimized} {
+	target, err := compile.NewTarget(compile.TargetSpec{Tier: tier})
+	if err != nil {
+		return err
+	}
+	b := nyanjit.NewBuilderFor(target, compile.Func{ABI: abi.C})
+	generate(b)
+	unit, err := b.Lower()
+	// ...
+}
+```
+
+At `TierBaseline`, each block is lowered as the Builder finishes it, and no `ir.Program` is ever built. At `TierOptimized`, the function is lowered as `compile.Lower` would lower it.
+
+To compile one function at several tiers or for several targets, build a [sealed program](./sealed-programs.mdx) once and lower it for each:
+
+```go
+program, err := b.Finish() // unbound nyanjit.NewBuilder()
+for _, tier := range []compile.Tier{compile.TierBaseline, compile.TierOptimized} {
+	target, _ := compile.NewTarget(compile.TargetSpec{Tier: tier})
+	unit, err := compile.Lower(target, program, compile.Func{ABI: abi.C})
+	// ...
+}
+```
+
+`nyanjit.Compile` takes a spec, so `nyanjit.Compile(program, compile.TargetSpec{Tier: compile.TierBaseline}, f)` selects the tier too.
+
+A bound Builder ends with `Lower`, and `Finish` on it returns `ErrInvalidFunction`. An unbound Builder ends with `Finish`, and `Lower` on it is invalid.
+
+## Trade-offs
+
+| | Baseline | Optimized |
+| --- | --- | --- |
+| Compile time | Fastest. | Slower on the same program: a bound Builder also records the function so it can fall back to the SSA pipeline, and it checks every IR rule. In measurements on small kernels it compiled 1.3 to 1.8 times slower than the baseline tier. |
+| Code on typical scalar kernels | Good. On the measured loop and floating-point kernels, run time matched the optimized tier. | The same engine produces the code, so run time is the same for programs the engine accepts. |
+| Programs the engine refuses (a backend limit or an unimplemented operation) | Returns `ErrBackendLimit` or `ErrUnsupported`. | Falls back to the SSA pipeline. |
+| Vector operations | Native 128-bit pieces for common operations on arm64, amd64, loong64 (LSX) and ppc64le (VSX/VMX); the rest are scalarized lane by lane. | Straight-line programs with vector operations go to the SSA pipeline, which lowers them natively, unless the engine keeps more operations native than the SSA pipeline would. Programs with control flow or Vars, and every program on ppc64le, stay with the engine when it has a native piece for them. |
+| `Unit.RegisterScopes` | Returns `ErrUnsupported`. | Supported. |
+| Backend limits (spill words, frame size, branch range) | The engine's. | The union of what the engine and the SSA pipeline accept. |
+
+Measured numbers are in [Performance](../reference/performance.mdx).
+
+**Choose the baseline tier** when compile latency matters most: an interpreter that compiles hot functions as it runs, a query engine that compiles per query, or any generator that emits a function once and runs it many times in a tight loop. Its code is good and its compile time is the lowest.
+
+**Keep the default (optimized)** when you cannot know in advance which programs you will receive, because the fallback means a valid program that hits a baseline limit still compiles. It is also the better starting point for straight-line SIMD kernels, which the SSA pipeline lowers natively. For either tier, check `Report().VectorOperations()` to see which operations were lowered natively and which were scalarized.
+
+If the baseline tier returns a `*compile.LimitError`, the function may compile at `TierOptimized`. A valid program can hit a tier-specific limit even though both tiers accept the same operations.
+
+## What the optimized tier adds
+
+`compile.Lower` at `TierOptimized` lowers with the baseline engine and passes a program to the SSA pipeline when:
+
+- the program has vector operations, which the SSA pipeline lowers natively. The engine keeps a straight-line program only when it would keep at least one more operation native than the SSA pipeline and scalarize none that the SSA pipeline keeps native; it also keeps a program with control flow or Vars, and every program on ppc64le, when it has a native piece for it;
+- the engine refuses it, because of a backend limit or an operation it does not implement; or
+- it is a `ContextNative` entry (a goroutine-stack entry with no split prologue) whose engine frame is over the limit `Bind` enforces (640 bytes, 240 on 386), and the SSA pipeline's frame fits.
+
+A `TierOptimized` Stream lowers each block with the engine as it arrives, checks every rule `ir.Seal` applies, and also records the function in a compact, lossless form. When the engine refuses the function or its frame, `Unit` expands the recording, seals it and lowers it as `Lower` would, so a late fallback pays for both the recording and the expansion. When the engine succeeds, `Unit.RegisterScopes` rebuilds the source from the recording in private storage without changing the Unit.
+
+On 386, only the baseline engine lays out Go's packed ABI0 words and several results, so `TierOptimized` lowers those programs, and programs with checkpoints, with it. The SSA pipeline alone returns `ErrBackendLimit` for them.
+
+## Falling back
+
+There is no automatic tier-up or switch between tiers at run time, and no execution state transfers between them. To compile a function at another tier, run the generator again with a Builder for the other target, or lower the same sealed program again. Then bind the resulting template. The codes are independent, so you manage the old and the new `Code` separately: call the new one, then `Close` the old one. `execution.Arena.BindAll` batches bindings while keeping the strict writable-to-executable transitions.
+
+To retry a function at the optimized tier when the baseline engine refuses it, compile the same sealed program twice:
+
+```go
+func compileFn(program *ir.SealedProgram, f compile.Func) (*execution.Code, error) {
+	for _, tier := range []compile.Tier{compile.TierBaseline, compile.TierOptimized} {
+		code, err := nyanjit.Compile(program, compile.TargetSpec{Tier: tier}, f)
+		if err == nil {
+			return code, nil
+		}
+		if !errors.Is(err, compile.ErrBackendLimit) && !errors.Is(err, compile.ErrUnsupported) {
+			return nil, err
+		}
+	}
+	return nil, errors.New("neither tier could compile the function")
+}
+```
+
+If you build the function with a bound Builder, rerun the generator against a Builder for the other target instead.
+
+## Faulting accesses
+
+A load or store followed by `OnFault(handler)` is a faulting access: the program's own signal handler resumes the function at the handler block when the access faults. Only the baseline engine lowers these, in every context except `ContextGoManaged`. The SSA pipeline and `compile.Emitter` refuse them, so at `TierOptimized` such a function has no fallback when the engine cannot lower it. `Unit.FaultTable()` lists where each access may fault and where its handler starts.
+
+## Limits that differ
+
+- **Vector lowering.** Baseline vectors and masks use scalar legalization, except the native 128-bit pieces the engine encodes on arm64, amd64, loong64 (LSX) and ppc64le. A baseline Stream rejects raw vector or mask label parameters.
+- **Hardened control flow** is unsupported on riscv64 and loong64 at both tiers.
+- **386** lacks FMA and 128-bit C results at both tiers.
+- **Frames.** Frame requirements differ and must satisfy the execution limits when the template is bound. A frame that is too large for the baseline engine can fit the SSA pipeline's allocation, and the other way around.
+
+## Loop alignment and tiers
+
+`TargetSpec.LoopAlignment` works at both tiers and pads loop headers to 16 bytes by default. See [loop alignment](./targets.mdx#loop-alignment).
+
+## Options that differ by tier
+
+Some [tuning options](./tuning.mdx) apply to one tier or pipeline only. `PreferSelectReturns` affects only the optimized tier on arm64. `LateBlockSearchDepth` and `MinValueTableCases` affect only the baseline engine, which also lowers programs at `TierOptimized` when it can. `Func.PCRelativeSymbols` needs the engine too: if lowering would need the SSA pipeline, it returns `compile.ErrUnsupported`.

@@ -1,0 +1,292 @@
+---
+title: Command line
+description: Complete reference for the NyanCC command line - modes, exit status, and every option with its status.
+---
+
+`nyancc` follows the gcc and clang command line closely. Each option on this page has one of three statuses:
+
+| Status | Meaning |
+|---|---|
+| **honoured** | The option does what it says. |
+| **ignored** | The option is accepted and has no effect. Nothing else is silently ignored. |
+| **rejected** | The option is an error (`nyancc: error: ...`, exit status 1). |
+
+## Synopsis
+
+```text
+nyancc [options] file.c ... [-- program-arg ...]   compile and run (JIT)
+nyancc -c [options] file.c ...                      write file.o for each input
+nyancc -o executable [options] file.c ...           compile and link an executable
+nyancc -E | -fsyntax-only [options] file.c ...      preprocess / check only
+nyancc -emit-raw | -emit-object | -emit-go-asm PKG | -emit-go-decl PKG |
+       -emit-go-layout PKG -layout ... | -emit-syso PKG DIR  [options] file.c ...
+nyancc -config FILE [options] [file.c ...]          read options from a JSON or YAML file
+```
+
+## Modes
+
+The mode is decided by the options on the command line.
+
+| Command | What it does |
+|---|---|
+| `nyancc [options] a.c ... [-- arg ...]` | Compile and run `main` in this process (JIT). `argv[0]` is the first input. gcc would link `a.out`. |
+| `-c` | Write one relocatable object per input, named `<input base>.o` in the current directory. With `-o FILE` and a single input, write `FILE`; `-o -` writes to standard output. |
+| `-o FILE` (no `-c`) | Compile all inputs together and link an executable with the system compiler driver (`-cc`): `cc` for Linux, `clang` for macOS and Windows targets. |
+| `-E` | Preprocess only, to standard output or `-o FILE`. |
+| `-fsyntax-only` | Compile fully and discard the object. There is no cheaper check. |
+| `-M`, `-MM` | Write the Makefile rule instead of compiling (implies `-E`). |
+| `-MD`, `-MMD` | Compile (`-c`, `-o` or `-fsyntax-only`) and also write the rule to `-MF FILE`, else `<output or input base>.d` in the current directory. |
+| `-emit-raw` | Write machine code for one self-contained leaf function to standard output. Freestanding by default. |
+| `-emit-object` | Link all inputs into one relocatable object on standard output. Does not combine with `-o`. |
+| `-emit-go-asm PKG`, `-emit-go-decl PKG` | Go assembly or Go declarations for `extern "Go"` definitions. See [Go assembly](../go/go-assembly.mdx). |
+| `-emit-go-layout PKG` | A Go file whose compile-time assertions check that Go types match C record layouts. See [Go assembly](../go/go-assembly.mdx). |
+| `-emit-syso PKG DIR` | A Go package with `.syso` files in `DIR`. See [`.syso` packages](../go/syso.mdx). |
+| `-config FILE` | Read options from a JSON or YAML file. See [Configuration files](../guides/configuration-files.mdx). |
+| `-print-config`, `-print-config-schema` | Print the effective configuration or the list of all configuration keys and exit. `-config-format yaml\|json` picks the format. |
+
+`-S` is rejected: there is no assembly output. Use `-c` for an object, `-emit-go-asm` for Go assembly. `-c` combined with `-E` or `-fsyntax-only` follows the latter, as in gcc; `-c` with any `-emit-*` option is an error, and so is `-o` with an `-emit-*` option.
+
+## Inputs
+
+- Inputs are C sources of any file name. Objects, archives, shared libraries, assembly and C++ files (`.o .obj .a .so .s .S .sx .cc .cpp .cxx .c++ .C .m .mm`) are rejected unless `-x c` comes first. Linking existing objects is not supported.
+- `-` is standard input, with the name `<stdin>`.
+- `--` ends the options. With no input before it, the words after it are inputs (as in gcc). Otherwise they are the program's arguments: they become `argv[1]` onwards and are accepted in run mode only; other modes give `emission does not accept program arguments`.
+- `@file` reads arguments from a file. White space separates, `'...'` and `"..."` group, a backslash quotes the next character, and files nest up to 16 deep. An unreadable `@file` stays a literal argument. `@file` is not expanded after `--`.
+- `-o -` writes to standard output. `-ofile` and `-o file` both work, as does `--output FILE`. A missing operand is an error.
+
+## Exit status and messages
+
+In run mode the exit status is the program's own (see [Running programs](../guides/running-programs.mdx#exit-status)). Otherwise:
+
+| Status | Meaning |
+|---|---|
+| 0 | Success. |
+| 1 | An unrecognised or unsupported option (`unrecognized command-line option '-foo'`, with `; did you mean '-bar'?` for a near miss), a compile error, an unreadable input, a link failure, or warnings promoted to errors by `-Werror`. |
+| 2 | Misuse of the command line: a missing operand, no input files, conflicting options. This also prints `Try 'nyancc --help' for more information.` |
+
+Option errors print `nyancc: error: <message>`. Compile diagnostics have the form `nyancc: file:line:col: message`; they have no gcc-style `error:` label. Errors, warnings, notes and option errors name files by the path given on the command line (`<stdin>` for standard input), as in gcc and `__FILE__`. A header found in a search directory is named by that directory joined with its path; bundled headers are `standard/<path>`. A path that contains `:` or a space is not rewritten and appears as `source/<basename>`.
+
+```text
+$ nyancc -foo x.c
+nyancc: error: unrecognized command-line option '-foo'; did you mean '-flto'?
+$ nyancc
+nyancc: error: no input files
+Try 'nyancc --help' for more information.
+```
+
+## Output and mode options
+
+| Option | Status | Notes |
+|---|---|---|
+| `-c`, `-o FILE`, `-E`, `-fsyntax-only`, `-` | honoured | See Modes. |
+| `-x c`, `-x none` | honoured | `-x` with another language is rejected. Every input is C, so `-x none` does nothing. |
+| `-S` | rejected | No assembly output. |
+| `-v` | honoured | Print the version on standard error and go on. With no other argument, it prints the version and exits. |
+| `--version`, `-version` | honoured | Print the version (`nyancc 0.1.0-dev (C23 frontend, nyanjit backend)`). |
+| `--help`, `-h`, `-help` | honoured | Print usage. |
+| `-dumpmachine`, `-dumpversion` | honoured | Print the triple of the target (`aarch64-linux-gnu`, `arm64-apple-darwin`, `x86_64-pc-windows-msvc`) or `23`. |
+
+## Language options
+
+| Option | Status | Notes |
+|---|---|---|
+| `-std=c23`, `c2x`, `iso9899:2024` (and `--std=`) | honoured | Strict C23. The default. Defines `__STRICT_ANSI__`. |
+| `-std=gnu23`, `gnu2x` | honoured | C23 plus the GNU extensions NyanCC implements. See below. |
+| `-std=c17`, `c18`, `iso9899:2017`, `iso9899:2018`, `-std=c11`, `iso9899:2011` | honoured | C17 or C11 without the GNU extensions. `__STDC_VERSION__` is `201710L` or `201112L`, and the C23-only keywords are ordinary identifiers. |
+| `-std=gnu17`, `gnu18`, `gnu11` | honoured | C17 or C11 with the GNU extensions. |
+| `-std=c89`, `c90`, `c99`, `c2y`, `gnu89`, `gnu90`, `gnu99`, `gnu2y`, `iso9899:1990`, `iso9899:199409`, `iso9899:1999`, `-ansi` | rejected | NyanCC implements C23, C17 and C11 only and does not pretend otherwise. |
+| `-fgnuc-version=MAJOR[.MINOR[.PATCH]]` | honoured | NyanCC specific. Defines `__GNUC__`, `__GNUC_MINOR__`, `__GNUC_PATCHLEVEL__` and `__VERSION__` so headers take their gcc paths. `0` (the default) defines none. Only the macros change. |
+| `-ffreestanding`, `-fhosted` | honoured | The default is hosted, except for `-emit-raw`. |
+| `-fsigned-char`, `-funsigned-char`, `-fno-unsigned-char`, `-fno-signed-char` | honoured | Plain `char` signedness. The last one wins. See [Cross-compiling](../guides/cross-compiling.mdx#plain-char). |
+| `-ftrapping-math`, `-fno-trapping-math` | honoured | Select signaling or quiet floating ordering comparisons (`<`, `<=`, `>`, `>=`). The default is quiet. The last one wins. See [Implementation-defined behaviour](./implementation-defined.mdx#j37-floating-point). |
+| `-pedantic` | ignored | Adds no warnings. |
+| `-pedantic-errors` | honoured | Turns the `nyancc-extension` warning into an error. |
+
+The GNU modes (`-std=gnu23`, `gnu17`, `gnu11`) enable named variadic macro parameters (`rest...`), the alternate keywords (`__inline__`, `__restrict`, `__typeof__`, `__alignof__`, ...), zero-length arrays, flexible-array structures as the last member of another structure, stray `;` between external declarations, statement expressions `({ ...; value; })`, `__builtin_*`, `__atomic_*` and `__sync_*` functions, `alloca`, computed goto, `a ?: b`, case ranges, `packed`, `aligned`, `weak` and `alias` attributes, SIMD vector types and intrinsics, minimal inline assembly (empty templates and single-instruction hints), named arguments, the implicit conversion between a function pointer and `void *` (warning `function-pointer-to-void`) and the layout-only `__int128_t`. The strict modes reject them. See [GNU extensions](../language/extensions.mdx). With glibc's own headers, use a GNU mode ([Headers and libc](../guides/headers-and-libc.mdx#using-glibcs-headers)).
+
+In the C17 and C11 modes NyanCC has one front end: `auto` type inference, empty `()` meaning `(void)`, `[[...]]` attributes, digit separators, `0b` literals, `#embed` and `_BitInt` are not switched off, and the bundled headers still declare the C23 library (`strdup`, `memccpy`, `<stdbit.h>`). Do not rely on `-std=c11` for gcc's exact C11 rejections.
+
+### Named arguments
+
+In the GNU modes, a call to a declared function can name its parameters with designator syntax. Positional arguments come first, named ones follow in any order, and every parameter is supplied exactly once:
+
+```c
+int diff(int left, int right);
+int r = diff(.right = 2, .left = 9);
+```
+
+A strict mode rejects the call with `named arguments require GNU mode`. Labels work on direct calls only, and add no evaluation-order guarantee.
+
+## Preprocessor options
+
+| Option | Status | Notes |
+|---|---|---|
+| `-D N[=V]`, `-DN[=V]`, `--define-macro N[=V]` | honoured | In command-line order, after the predefined macros. Forbidden standard names are an error. |
+| `-U N`, `-UN`, `--undefine-macro N` | honoured | |
+| `-undef` | honoured | Omit the target macros; keep the standard ones. |
+| `-I DIR`, `-IDIR`, `--include-directory DIR` | honoured | |
+| `-iquote DIR`, `-isystem DIR`, `-idirafter DIR` | honoured | See [Include search](../guides/headers-and-libc.mdx#search-order). |
+| `-nostdinc` | honoured | Do not search NyanCC's bundled headers. |
+| `-include FILE` | honoured | Included before line 1, after the macro options. The file is not searched on the include path. |
+| `-I-` | not supported | It is read as a directory named `-`. |
+| `-sysroot DIR`, `--sysroot=DIR` | honoured | Passed to the link driver and `-emit-syso`. Does **not** add header directories. |
+| `-fmax-include-depth=N` | honoured | Default 100. |
+| `-fmax-source-bytes=N` | honoured | NyanCC specific. Default 256 MiB per source file. |
+| `-Wp,...` | rejected | |
+| `-P`, `-C`, `-H`, `-dM` | rejected | Unrecognised options. |
+
+Headers found under `-isystem`, `-idirafter` or in NyanCC's own set are system headers: they may redefine a macro with a different replacement list (the new one wins, silently); the same redefinition in other files is an error.
+
+### Dependency files
+
+| Option | Status | Notes |
+|---|---|---|
+| `-M`, `-MM` | honoured | Write the rule instead of compiling. `-MM` omits `-isystem` and `-idirafter` headers. |
+| `-MD`, `-MMD` | honoured | Write the rule as a side effect of compiling. |
+| `-MF FILE`, `-MT T`, `-MQ T`, `-MP` | honoured | `-MQ` also escapes `$`. These need one of the four options above. |
+| `-MG` | ignored | |
+
+One rule per input. The headers are the files read through `#include` (not `#embed`); the bundled headers are not listed.
+
+## Warning options
+
+Every warning NyanCC has is on by default.
+
+| Option | Status | Notes |
+|---|---|---|
+| `-w` | honoured | No warnings. |
+| `-W<name>`, `-Wno-<name>` | honoured | For the stable names below. |
+| `-Werror`, `-Wno-error` | honoured | A promoted warning prints as `error: ... [-Werror=name]` and the command fails before any output is written. |
+| `-Werror=<name>`, `-Wno-error=<name>` | honoured | |
+| `-Wall`, `-Wextra`, `-Wpedantic` and every other unknown `-W...` and `-Wno-...` | ignored | Unknown names are not an error (gcc is the same for `-Wno-*`). |
+
+The stable warning names are:
+
+| Warning name | Warns about |
+|---|---|
+| `cpp` | `#warning` |
+| `deprecated-declarations` | use of a `[[deprecated]]` entity |
+| `unused-result` | the discarded result of a `[[nodiscard]]` call |
+| `backslash-newline-at-eof` | a backslash at the end of a file |
+| `pragmas` | malformed or ignored `#pragma` |
+| `nyancc-extension` | use of a NyanCC extension (an error with `-pedantic-errors`) |
+| `try-unreachable-catch` | an unreachable `catch` of a `try` |
+| `function-pointer-to-void` | conversion between a function pointer and `void *` (GNU modes only) |
+| `unknown-attribute` | a GNU attribute NyanCC does not know, which is ignored (GNU modes) |
+| `pointer-sign` | a pointer conversion between integer types that differ only in signedness (GNU modes; strict modes keep the error) |
+| `async-signal-safe-unmatched` | a `-fasync-signal-safe` entry that names no function any unit declares (see [Signal safety](../language/signal-safety.mdx)) |
+| `go-libc-unmatched` | a `-fgo-libc-allow` or `-fgo-libc-deny` entry that matches no function called from `go_abi` code (see [Libc emulation](./libc-emulation.mdx)) |
+
+```text
+$ nyancc -Werror=cpp wr.c
+wr.c:1:2: #warning "careful" [-Werror=cpp]
+nyancc: 1 warning(s) treated as errors
+```
+
+`-fdiagnostics-color[=auto|always|never]`, `-fno-diagnostics-color`, `-fcolor-diagnostics` and `-fno-color-diagnostics` are accepted and ignored; the output is never coloured. Other `-fdiagnostics-*` options are not accepted.
+
+## Target and code generation
+
+| Option | Status | Notes |
+|---|---|---|
+| `-target T`, `-target=T`, `--target=T`, `--target T` | honoured | An architecture (`arm64`, `amd64`, `386`, `riscv64`, `loong64`, `ppc64le`, plus aliases; this means Linux), a Linux GNU triple, a macOS triple (`arm64-apple-darwin`, `x86_64-apple-darwin`) or a Windows triple (`x86_64-pc-windows-msvc`, `aarch64-pc-windows-msvc`). Only with a mode that does not run the program. See [Cross-compiling](../guides/cross-compiling.mdx). |
+| `-abi c`, `-abi go`, `-abi=go` | honoured | Entry calling convention. `go` is for [`[[nyancc::go_abi]]`](../go/go-abi.mdx); `-o` and `-emit-syso` require `c`. |
+| `-msse3`, `-mssse3`, `-msse4.1`, `-msse4.2`, `-mpopcnt`, `-mavx`, `-mavx2` (and the `-mno-` forms) | honoured | amd64 targets only (an error elsewhere). The default is SSE2. In the GNU modes they enable the matching intrinsics headers and macros. SSE4.2 implies SSE4.1, SSSE3, SSE3, CRC32 and POPCNT, and AVX2 implies AVX and SSE4.2. An explicit `-mpopcnt` or `-mno-popcnt` overrides the SSE4.2 implication in either order. A function `target` attribute can override these settings. The AVX levels cover a subset of the intrinsics. See [SIMD](../language/simd.mdx). |
+| `-m64`, `-march=`, `-mtune=`, `-mcpu=`, `-mabi=` | ignored | `-m64` is what NyanCC generates for 64-bit targets. `-march=native` leaves the SIMD feature set unchanged. |
+| `-m32`, `-mx32`, `-m16` and any other `-m...` | rejected | Use `-target 386` for 32-bit x86. |
+| `-fjobs=N` | honoured | NyanCC specific. The number of goroutines that compile the functions of an object (or of a JIT program). `1` is serial. The default is the smaller of `GOMAXPROCS` and 8. The object is byte-identical for every `N`. |
+| `-falign-loops=N`, `-fno-align-loops` | honoured | NyanCC specific. Pad the code before each loop header to a multiple of `N` bytes. `N` is 0 (the default: the backend's 16 bytes), 1 (no padding, the same as `-fno-align-loops`), 16, 32 or 64. Any other value, the `n:m` max-skip form and a bare `-falign-loops` are errors. |
+| `-fnyancc-profile-generate=PATH`, `-fnyancc-profile-use=PATH` | honoured | NyanCC specific. Linux arm64 hosted C objects only. See [Profile-guided block placement](../guides/profile-guided-placement.mdx). |
+| `-O`, `-O0` to `-O3`, `-Os`, `-Og`, `-Ofast`, `-Oz` | ignored | There is one optimisation level. |
+| `-g`, `-g0` to `-g3`, `-ggdb`, `-gdwarf-N`, any `-g...` | ignored | No debug information. |
+| `-pipe`, `-pthread`, `-Qunused-arguments` | ignored | `-pthread` is added to every hosted link anyway. |
+| `-Wa,...` | ignored | There is no assembler. |
+
+### Unwinding and run-time behaviour
+
+| Option | Status | Notes |
+|---|---|---|
+| `-fasynchronous-unwind-tables`, `-funwind-tables` | honoured | Write `.eh_frame` (the default). |
+| `-fno-asynchronous-unwind-tables`, `-fno-unwind-tables` | honoured | Leave `.eh_frame` out. The last of the four wins; they otherwise mean the same. No effect on `-emit-go-asm`, `-emit-raw` and `-emit-syso`, which never carry the section. |
+| `-funwind-longjmp` | honoured | `longjmp` runs the clean-ups, `defer` bodies and VLA releases of the scopes it skips. Do not link objects made with and without it. See [Cleanup and unwinding](../language/cleanup-and-unwinding.mdx). |
+| `-fucontext-no-sigmask` | honoured | `<ucontext.h>` skips saving and restoring the signal mask on each switch. See [setjmp and contexts](../language/setjmp-and-contexts.mdx). |
+| `-fblunt-setjmp-memory` | honoured | Keep every local of a function that calls `setjmp`, `getcontext` or `try` in memory. |
+
+### Async-signal safety and libc emulation
+
+| Option | Status | Notes |
+|---|---|---|
+| `-fasync-signal-safe=ENTRY[,ENTRY...]`, `-fasync-signal-safe-list=FILE` | honoured | NyanCC specific; repeatable. Treat the named functions as if every declaration carried `[[nyancc::async_signal_safe]]`. An entry is a C identifier or a `/REGEXP/` matched against the whole function name. A `FILE` has one entry per line, `#` starts a comment, at most 1 MiB. An entry that matches nothing gets the warning `async-signal-safe-unmatched`. See [Signal safety](../language/signal-safety.mdx). |
+| `-fgo-libc` | honoured | An implicit `#include <nyancc/libc.h>` before line 1 of every unit. See [Libc emulation](./libc-emulation.mdx). |
+| `-fgo-libc-allow=ENTRY[,ENTRY...]`, `-fgo-libc-allow-list=FILE`, `-fgo-libc-deny=ENTRY[,ENTRY...]`, `-fgo-libc-deny-list=FILE` | honoured | NyanCC specific; repeatable. Entries are written as for `-fasync-signal-safe`. Deny wins over allow. See [Libc emulation](./libc-emulation.mdx#user-lists-allow-and-deny). |
+
+### Other `-f` options
+
+Accepted and ignored (each also as `-fno-...`): `strict-aliasing`, `wrapv`, `common`, `omit-frame-pointer`, `pic`, `PIC`, `pie`, `PIE`, `stack-protector` (and `-all`, `-strong`, `-explicit`), `exceptions`, `function-sections`, `data-sections`, `ident`, `builtin`, `plt`, `semantic-interposition`, `lto`, `fat-lto-objects`, `delete-null-pointer-checks`, `math-errno`, `fast-math`, `inline`, `inline-functions`, `caret-diagnostics`, `show-column`, `stack-clash-protection`, `cf-protection`, `strict-overflow`, `keep-inline-functions`, `merge-constants`, `unroll-loops`, `tree-vectorize`, `pipe`.
+
+Accepted and ignored with a value: `-fvisibility=`, `-flto=`, `-fcf-protection=`, `-fdebug-prefix-map=`, `-fstack-protector-*`, `-fmax-errors=`, `-fmessage-length=`, `-ftls-model=`, `-fstack-check=`.
+
+Rejected: `-ftrapv`, `-fopenmp`, `-fsanitize=*`, `-fprofile-*`, `-fshort-enums`, `-fpack-struct`. Any other `-f...` is an unrecognised option.
+
+## Linking
+
+These options are honoured with `-o` and passed to the link driver in command-line order. They are ignored with `-c`, `-E` and `-fsyntax-only`, and an error in run mode and the `-emit-*` modes.
+
+| Option | Status | Notes |
+|---|---|---|
+| `-Wl,a,b`, `-Xlinker x` | honoured | |
+| `-l NAME`, `-lNAME`, `-L DIR`, `-LDIR` | honoured | |
+| `-static`, `-pie`, `-no-pie`, `-rdynamic`, `-s`, `-nostartfiles`, `-nodefaultlibs` | honoured | |
+| `-cc DRIVER` | honoured | NyanCC specific. The system compiler driver. Default `cc` on Linux, a cross driver for another Linux architecture, and `clang` for macOS and Windows targets (`lld-link` for Windows with `-nostdlib`). |
+| `-sysroot DIR`, `--sysroot=DIR` | honoured | Passed to the driver as `--sysroot=DIR` (`-isysroot DIR` for macOS targets). |
+| `-nostdlib` | honoured with `-o` | A static freestanding executable; define `_start` (`main` on Windows). Ignored with `-c`. With `-target 386` it needs `-cc` unless the host can run `cc -m32`. |
+| `-shared`, `-static-pie`, `-symbolic` | rejected | NyanCC cannot produce shared objects or static PIE. |
+
+See [Objects and executables](../guides/objects-and-executables.mdx).
+
+## Go-oriented options
+
+These belong to NyanCC and have no gcc equivalent. Each is described on its own page.
+
+| Option | Notes |
+|---|---|
+| `-emit-go-asm PKG`, `-emit-go-decl PKG` | [Go assembly](../go/go-assembly.mdx). |
+| `-emit-go-layout PKG`, `-layout GoType=ctype[,cmember=GoField...]`, `-layout-c FILE` | [Go assembly](../go/go-assembly.mdx). `-layout` and `-layout-c` need `-emit-go-layout`. |
+| `-emit-syso PKG DIR`, `-ld LINKER`, `-linux-system-library LIB` | [`.syso` packages](../go/syso.mdx). `-ld` and `-linux-system-library` need `-emit-syso`. |
+| `-abi go`, `-go-system-stack` | [Go ABI](../go/go-abi.mdx). `-go-system-stack` needs `-emit-object -abi go`. |
+
+## Differences from gcc and clang
+
+- Without `-c` or `-o`, the program runs in process. There is no implicit `a.out`.
+- `-emit-*`, `-layout`, `-cc`, `-ld`, `-linux-system-library`, `-go-system-stack`, `-abi`, `-config`, `-print-config` and the `-fnyancc-*`, `-fgo-libc*`, `-fasync-signal-safe*`, `-fjobs` and `-fgnuc-version` options are NyanCC's own.
+- `-E` prints tokens without line markers (like `gcc -E -P`): one output line per source line of the first token that changed it, a space where the source had one, inside a macro expansion, or where two tokens would fuse. Comments and `#pragma` lines are dropped. The output is for reading and for `-M`, not for feeding to another compiler.
+- `-MD` and `-MMD` write the dependency file in the current directory, not next to the object named by `-o`. `-MT` replaces the default target, and `-MQ` also escapes `$`.
+- All warnings are on. `-Wall` and friends add none, and the list of names above is NyanCC's, not gcc's. `-Werror` fails the command after compiling and before any output is written, so no object is left behind.
+- Anything accepted and ignored is listed on this page. Nothing else is silently ignored.
+- `-D` of a name the standard forbids (`__STDC_VERSION__`) is an error, not a warning.
+- Bundled headers appear in diagnostics and `__FILE__` as `standard/<path>`, where gcc shows its installation directory.
+- Compile errors have no `error:` label, and `-fdiagnostics-*` options other than `-fdiagnostics-color` are not accepted.
+- `-std=` older than C11 and `-ansi` are errors.
+- Existing object files, archives and C++ files cannot be inputs.
+- `-m32` is an error; the equivalent is `-target 386`.
+
+## The Go API for command lines
+
+The parser is table driven and has no dependency on the `flag` package. The `nyancc` Go package exports it, so a program that embeds NyanCC can accept the same command line:
+
+```go
+cfg, inv, err := nyancc.ParseArgs(os.Args[1:]) // *Config, *Invocation, error
+if err != nil {
+	var oe *nyancc.OptionError
+	if errors.As(err, &oe) {
+		// oe.Status is the exit status: 1 or 2
+	}
+}
+opts, search := cfg.UnitOptions("a.c", warn) // SourceOptions for one file on disk
+```
+
+- `Config` is the single source of truth for how a unit is compiled: target, standard, environment, ABI, macros, include search, feature flags, warning policy and limits. `Config.Args()` writes a `Config` back as an argument vector that `ParseArgs` reads as an equal one.
+- `Invocation` is the driver-only part: the mode, inputs, output, program arguments, link options, `-M` options and emit options.
+- `ParseArgs` also expands `@file` response files. Informational requests (`--help`, `--version`, `-dumpmachine`) return an `Invocation` with `Info` set and need no input.
+
+The `cmd/nyancc` command is a thin layer over these. The package that parses and checks C without generating code is described in [the front-end library](../go/frontend-library.mdx). The root `nyancc` package is not yet a stable Go API.

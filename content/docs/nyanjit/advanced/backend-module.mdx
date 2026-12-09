@@ -1,0 +1,162 @@
+---
+title: The backend module
+description: Use NyanJIT's ABIs, encoders, register allocators and executable memory without its IR.
+---
+
+NyanJIT's lower layers are a separate Go module, `github.com/nyanjit/nyanjit/backend`. A project with its own IR, control model or calling scheme (a bytecode VM, a Wasm or DSL compiler, a regex engine) can use them directly, without NyanJIT's IR, Builder or `compile` package.
+
+The module does not depend on the main module. No package in it imports `ir`, `builder`, `compile` or the root `nyanjit` package.
+
+<Callout type="warn" title="API stability">
+The backend module is versioned separately from the root module, and its API may still change between minor releases. Construct the module's exported structs with keyed fields: field order is not part of the API.
+</Callout>
+
+## What is in it
+
+| Package | Purpose |
+| --- | --- |
+| `backend` | Shared vocabulary: physical `Register`s and named `RegisterSet`s, value register `Class`es, and the `ErrInvalidFunction` and `ErrBackendLimit` errors. |
+| `backend/op` | Operation vocabulary: opcodes, branch conditions, byte orders. |
+| `backend/abi` | Calling conventions, call effects, CPU profiles, stack policies and emission reports. Classify calls with `abi.ClassifyEntry` and `abi.PreflightCall`. |
+| `backend/target/amd64`, `arm64`, `i386`, `riscv64`, `loong64`, `ppc64` | Per-ISA policies, register files, size functions, byte and text assemblers, and Go frame descriptions. |
+| `backend/machine` | An IR-neutral instruction stream: labels, layout, branch relaxation, literal pools, relocations and generic passes. |
+| `backend/regalloc` | Register allocation: the `Allocator` protocol with its `Batch` and `Online` implementations and `Verify`, the client-driven `Residency`, and their primitives. |
+| `backend/sequence` | Checkpoint, `CheckpointStart` and `Resume` instruction sequences shared by every target. |
+| `backend/intrinsic` | Function IDs for inline operations: scalar math, carryless multiplication, packed estimates and crypto primitives. See [Inline functions](../builder/arithmetic.mdx#inline-functions). |
+| `backend/execution` | Executable memory, `Template`, `Bind`, `Code`, `Arena`, `Batch` and typed Go function views. |
+| `backend/goregister` | Registration of generated Go frames with the Go runtime. |
+| `backend/cpuprofile` | Host ISA feature discovery (`cpuprofile.Host()`). |
+
+The six targets are amd64, arm64, 386, riscv64, ppc64le and loong64 on Linux. Encoders and listings for all of them work on any host. Executable mappings and calls need a supported host. Big-endian ppc64 is not supported.
+
+## Writing a front end
+
+A front end does the following:
+
+1. **Pick a target and its `Policy`.** The policy gives the register file, the parameter and result registers, the scratch register and the branch range check.
+2. **Append `machine.Instruction` values** to a `machine.Stream` sized with the target's `PhysicalSize` (ppc64: `Emitter.Size`). Branch operands are label indices. `machine.RelaxBranches` and `machine.ResolveBranches` turn them into byte PCs.
+3. **Visit each located instruction** with the target's byte assembler through `machine.Visit` (ppc64: expand with `Emitter.Expand` first and visit the result), or with a text assembler for a listing. This works for every target on any host.
+4. **Map the bytes** with `execution.NewCode` and call them.
+
+Each target has a `FORMS.md` that lists the instruction forms it accepts, their operand constraints and encoded sizes, for example [backend/target/amd64/FORMS.md](https://github.com/nyanjit/nyanjit/blob/main/backend/target/amd64/FORMS.md). A table test assembles every row. `PhysicalSize` is the authority for the size of any form.
+
+### A first function
+
+This returns the sum of its two arguments on arm64. To target amd64, import `target/amd64` and use the same instructions: its text assembler prints `mov RAX, RDI; add RAX, RSI; ret`.
+
+```go
+package main
+
+import (
+	"fmt"
+	"log"
+
+	"github.com/nyanjit/nyanjit/backend/abi"
+	"github.com/nyanjit/nyanjit/backend/execution"
+	"github.com/nyanjit/nyanjit/backend/machine"
+	"github.com/nyanjit/nyanjit/backend/op"
+	"github.com/nyanjit/nyanjit/backend/target/arm64"
+)
+
+func main() {
+	const stack = abi.StackNoUse // a leaf function needs no frame
+	policy := arm64.NewPolicy(abi.C, stack)
+	x, _ := policy.ParamRegister(0)
+	y, _ := policy.ParamRegister(1)
+	program := []machine.Instruction{
+		{Op: machine.OpBinary, Arithmetic: op.OpAdd, Bits: 64, A: policy.ResultRegister(), B: x, C: y},
+		{Op: machine.OpReturn},
+	}
+
+	text := arm64.NewTextAssembler(stack, 0)
+	bytes := arm64.NewByteAssembler(stack, 0)
+	for _, ins := range program {
+		if err := machine.Visit(ins, text); err != nil {
+			log.Fatal(err)
+		}
+		if err := machine.Visit(ins, bytes); err != nil {
+			log.Fatal(err)
+		}
+	}
+	fmt.Print(text.Text())
+
+	code, err := execution.NewCode(bytes.Bytes(), execution.CodeOptions{
+		ABI: abi.C,
+		Signature: abi.Signature{
+			Params:  []abi.Word{{Bits: 64}, {Bits: 64}},
+			Results: []abi.Word{{Bits: 64}},
+		},
+	}, nil)
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer code.Close()
+	fmt.Println(code.Call(20, 22))
+}
+```
+
+On linux/arm64:
+
+```text
+0000  adds X0, X0, X1
+0004  ret
+42 <nil>
+```
+
+`execution.NewCode` maps raw bytes. It performs none of the checks the compiler does, so the caller declares the frame size (`CodeOptions.StackBytes`), the signature and the call targets accurately. See [Safety](../reference/safety.mdx).
+
+## Register allocation
+
+`regalloc` offers two ways to assign registers.
+
+**`regalloc.Residency`** works on a linear instruction sequence. You give it the values and the positions where each is read. Then you walk the sequence: ask it to load inputs (`Ensure`), free them at their last use (`Consume`), pick result registers (`Choose`) and free fixed registers (`Evict`). It spills the value used furthest in the future, rematerializes constants, reuses dead slots, and emits spills, reloads and moves through a `Mover` you supply. Blocks are allocated one at a time and joined with `PlanEdgeTransfer`.
+
+**`regalloc.Allocator`** takes a whole `regalloc.Function`: its values, the operands at each position (with fixed, tied and early-clobber constraints and preferred registers), calls as `abi.CallEffect`s, the entry as an `abi.EntryLayout`, and blocks whose parameters receive edge arguments. You walk the function in layout order, and the allocator emits spills, reloads, moves and edge transfers through your `Mover`. `regalloc.FunctionBuilder` builds a `Function` from slices. Two implementations are provided:
+
+- `regalloc.Batch` allocates the whole function at once, with liveness analysis and live-range splitting.
+- `regalloc.Online` allocates as you walk, with no liveness analysis, and keeps values that cross blocks in home slots. It is faster, and gives the best code when you pass cross-block values as block arguments.
+
+`regalloc.Verify` checks any implementation: it allocates a function with an `Allocator` and checks, over every path, that each use finds its value where `Operand` says. The `examples/stackvm` program compiles every bytecode with either allocator, selected with `-alloc online|batch`.
+
+## Machine layer
+
+`machine` handles layout, branch relaxation, literal pools and relocations. Target policies can implement two optional interfaces for stream passes:
+
+- `machine.LoopFuser` turns countdown loops into `LOOP` on amd64, CTR loops on ppc64le and register-zero branches on arm64, riscv64 and loong64.
+- `machine.FlagElider` removes unread flag updates: CR0 and XER updates on ppc64le, `LEA` for additions whose flags no path reads on amd64 and 386, and `MOVZX` instead of an `AND` that zero-extends an 8- or 16-bit result on 386.
+
+`machine.Stream.AppendMeasured(ins, size, modified)` appends an instruction whose encoded size and conservative flag effects you already know, skipping target callbacks.
+
+## Executable memory, Go frames and calls
+
+- `execution.NewCode` maps machine bytes and optionally registers a Go frame. `execution.Template`, `Bind`, `BindIn`, `Arena` and `BindGroup` are the same objects the compiler uses. See [Lowering](../compiler/lowering.mdx#binding).
+- `execution.NewBatch()` queues templates that arrive over time and binds them with one write-to-execute transition. `batch.Add(template, symbols)` links the template and queues it, and returns the index of its `Code` in the next flush. `batch.Flush(arena)` binds everything queued as `Arena.BindAll` would, returns the `Code`s in `Add` order and leaves the batch empty and reusable. `Len` and `Size` let you flush at a threshold, and `Discard` drops the queue. Use `Template.Bind` for a `Code` that must run now, `Arena.BindAll` when all templates are in hand, and `Batch` when they accumulate: the cost is the `mprotect` of the write-to-execute transition, once per flush instead of once per `Code`. The `Code`s of one flush share pages, and `Code`s of different flushes never do. A `Batch` is not safe for concurrent use.
+- `goregister` registers pointer-free generated functions with the Go runtime. Each target's `GoFrame` builds the `goregister.Frame` for a laid-out function. Set its name, argument bytes and `PointerFree`, and pass it to `goregister.Register`. Several functions laid out back to back register as one module. Generated code that calls Go functions must run in a frame the Go unwinder can walk.
+- Code that starts with Go's split prologue (`machine.OpStackCheck` and `OpMoreStack`) may set `Frame.Splittable` and use up to 1 MiB of frame. Without a stack check, a frame must fit Go's nosplit allowance: 640 bytes, or 240 on 386.
+- `execution.CallForeign(address, args)` performs the runtime-aware Go-to-C transition. Generated code running in a registered Go frame can call only ordinary Go functions with a fixed signature, so wrap a C function in a fixed-arity Go function and call that:
+
+```go
+func callC2(target, a, b uintptr) uintptr {
+	return execution.CallForeign(target, []uintptr{a, b})
+}
+
+address := reflect.ValueOf(callC2).Pointer()
+```
+
+Code running with the C ABI outside a Go frame calls C directly.
+
+## Ownership and borrowing
+
+Several results borrow the producer's storage. Read them and copy what you need afterwards:
+
+- `Stream.Instructions()` is read-only and borrowed until the next stream mutation or layout pass.
+- `ResolveBranches` returns locations borrowed until the next `ResolveBranches`, `CompactBranches` or `RelaxBranches` call on that stream.
+- Byte assemblers return read-only `Bytes()` and `Relocations()` that stay valid until their next mutation.
+- `regalloc.Residency` results (`Uses`, `Locations`) are borrowed until its next `Finish`, `Reset`, `Trim`, `TrimToBudget` or `Decay`.
+- A `Batch`'s or `Online`'s walk results (`Operand`, `Slots`, `Report`) are valid until its next `Allocate` or `Finish`.
+
+`machine.Workspace` and the allocators keep their storage from one function to the next, so a warm compile allocates little. They are not safe for concurrent use. `RetainedBytes`, `Trim`, `TrimToBudget` and `Decay` control how much they keep. `backend/README.md` in the repository lists every contract.
+
+## Examples
+
+`examples/stackvm` in the [NyanJIT repository](https://github.com/nyanjit/nyanjit/blob/main/examples/stackvm/compile.go) compiles a small stack bytecode with these packages alone. Its IR path compiles the same programs with `ir.ProgramBuilder` (see [raw IR](./raw-ir.mdx)). Run `go run ./examples/stackvm -S -arch loong64` to print a cross-target listing.

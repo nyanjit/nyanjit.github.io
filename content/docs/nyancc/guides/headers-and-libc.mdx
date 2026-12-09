@@ -1,0 +1,162 @@
+---
+title: Headers and libc
+description: Which headers NyanCC bundles, how its C library relates to glibc, and how to use glibc's own headers and the feature test macros.
+---
+
+NyanCC ships its own copy of the C23 standard headers inside the binary, and uses the host's glibc as the C library. This page explains what that means for the headers you can include, how to reach glibc's headers for everything else, and which options select which names.
+
+## Bundled headers
+
+These headers are built into nyancc. They are found without any `-I` option and do not depend on files installed on the machine:
+
+| Group | Headers |
+|---|---|
+| Language support | `<stddef.h>`, `<stdarg.h>`, `<stdbool.h>`, `<stdalign.h>`, `<stdnoreturn.h>`, `<iso646.h>`, `<limits.h>`, `<float.h>`, `<stdint.h>`, `<inttypes.h>`, `<stdbit.h>`, `<stdckdint.h>` |
+| Library | `<assert.h>`, `<ctype.h>`, `<errno.h>`, `<fenv.h>`, `<locale.h>`, `<math.h>`, `<tgmath.h>`, `<complex.h>`, `<setjmp.h>`, `<signal.h>`, `<stdatomic.h>`, `<stdio.h>`, `<stdlib.h>`, `<string.h>`, `<threads.h>`, `<time.h>`, `<uchar.h>`, `<wchar.h>`, `<wctype.h>` |
+| POSIX subset | `<ucontext.h>`, `<alloca.h>` |
+| SIMD intrinsics (GNU modes) | `<arm_neon.h>` on arm64. On amd64, the x86 intrinsic headers `<xmmintrin.h>`, `<emmintrin.h>`, `<pmmintrin.h>`, `<tmmintrin.h>`, `<smmintrin.h>`, `<nmmintrin.h>`, `<popcntintrin.h>`, `<avxintrin.h>`, `<avx2intrin.h>`, `<immintrin.h>`, `<x86intrin.h>` and a few more. AVX-512 is not supported. See [SIMD](../language/simd.mdx) |
+| NyanCC's own | `<stdunwind.h>` ([cleanup and unwinding](../language/cleanup-and-unwinding.mdx)), `<nyancc/go.h>` ([goroutines](../go/goroutines.mdx)), `<nyancc/libc.h>` ([libc emulation](../reference/libc-emulation.mdx)) |
+
+The headers describe the *target*, not the host: `size_t`, `long`, `wchar_t`, `<limits.h>` values and `long double` follow the architecture chosen with `-target` ([Cross-compiling](./cross-compiling.mdx)).
+
+NyanCC bundles no `<unistd.h>`, `<sys/types.h>`, `<sys/stat.h>`, `<fcntl.h>`, `<pthread.h>`, `<dirent.h>` or other `sys/` headers. A program that includes them needs glibc's headers (below).
+
+```text
+$ nyancc posix.c
+nyancc: posix.c:2:2: include file "unistd.h" not found
+```
+
+## The C library
+
+The library behind those headers is **glibc** on Linux. In the in-process mode, calls bind to the glibc loaded in the `nyancc` process; in an executable, your linker driver links glibc as usual. (macOS and Windows targets use the system C runtime; see [Platforms and limitations](../reference/platforms.mdx).) NyanCC replaces or supplements glibc only where it has to:
+
+- the math functions it implements itself (parts of `<math.h>` and `<complex.h>`), so results for those do not depend on the host's libm;
+- `<stdbit.h>` and `<stdckdint.h>`, which glibc has no equivalent for;
+- the C23 additions to `printf`, `scanf` and the `strto*` functions (the `%b` conversion and `0b` prefixes), which older glibc versions lack;
+- `timespec_get` time bases newer than the host's glibc;
+- atomics, `setjmp`/`longjmp`, `<ucontext.h>`, `<signal.h>` signal-safety checks and the unwinding runtime, which are NyanCC's own in every mode;
+- in freestanding programs, the functions of `<string.h>`.
+
+These pieces are written in C, embedded in NyanCC, and compiled into your program when it uses them. In objects they are weak symbols, so a definition of your own wins.
+
+glibc 2.38 or newer is needed for the C23 conversion functions and for `strlcpy` and `strlcat`.
+
+## Search order
+
+For `#include "file.h"` the compiler looks in:
+
+1. the directory of the file that contains the `#include`;
+2. directories given with `-iquote`;
+3. directories given with `-I`, in order;
+4. directories given with `-isystem`, in order;
+5. NyanCC's bundled headers;
+6. directories given with `-idirafter`.
+
+`#include <file.h>` skips the first two steps. Command-line order matters only within one kind of option. A header found in a `-I` directory shadows the bundled one of the same name. `-nostdinc` drops step 5.
+
+```sh
+$ nyancc -Iover ov.c        # over/stdbool.h wins over the bundled <stdbool.h>
+$ nyancc -idirafter over ov.c   # the bundled one wins; over/ is searched last
+```
+
+Headers found under `-isystem`, `-idirafter` or in NyanCC's own set are **system headers**: they may redefine a macro with a different replacement list (the new definition wins silently, as in gcc). The same redefinition in your own files is an error. `#include <stdc-predef.h>` does nothing wherever a copy is found, as in gcc.
+
+Names in `#include` are paths relative to a search directory. `#include "../x.h"` is accepted when the result stays inside the directory that holds the including file; absolute paths and backslashes are rejected.
+
+`-include FILE` includes a file before the first line of the source, after the `-D` and `-U` options. The name is used as a path, not searched for along the include path.
+
+## Using glibc's headers
+
+To include headers NyanCC does not bundle, point `-isystem` at the system include directories and use `-std=gnu23`:
+
+```sh
+nyancc -std=gnu23 -isystem /usr/include -isystem /usr/include/aarch64-linux-gnu prog.c
+```
+
+On Debian-style multiarch systems, the second directory is `/usr/include/<triple>` for the architecture you compile for (`x86_64-linux-gnu`, `aarch64-linux-gnu`). Two arrangements work:
+
+| Options | Effect |
+|---|---|
+| `-isystem /usr/include -isystem /usr/include/<triple>` | glibc's headers win wherever both sets have a header of that name. |
+| `-idirafter /usr/include/<triple> -idirafter /usr/include` | NyanCC's headers first; glibc's only for the headers NyanCC does not have. |
+
+`-std=gnu23` matters: Linux's own headers (`<linux/...>`, pulled in by some glibc headers) use GNU extensions that strict `-std=c23` rejects. Programs that stick to ISO headers work in strict mode.
+
+A complete example that uses POSIX calls:
+
+```c title="posix.c"
+#include <stdio.h>
+#include <unistd.h>
+#include <sys/stat.h>
+
+int main(void) {
+    struct stat st;
+    if (stat("/", &st) != 0) return 1;
+    printf("pid>0: %d, root is dir: %d\n", getpid() > 0, S_ISDIR(st.st_mode));
+    return 0;
+}
+```
+
+```sh
+$ nyancc -std=gnu23 -isystem /usr/include -isystem /usr/include/aarch64-linux-gnu -o posix posix.c
+$ ./posix
+pid>0: 1, root is dir: 1
+```
+
+Use `-o` (or `-c`) here. The in-process mode compiles the same source but stops at the first function it cannot bind:
+
+```text
+nyancc: include1/sys/stat.h:205:12: undefined function "stat"
+```
+
+See [What the program can call](./running-programs.mdx#what-the-program-can-call).
+
+A few details when mixing glibc's headers with NyanCC's:
+
+- `<setjmp.h>` and `<ucontext.h>` always come from NyanCC, whatever the search order, because they declare compiler built-ins that glibc's versions lack. `jmp_buf` is NyanCC's own type, with glibc's size and alignment.
+- `FILE`, `fpos_t`, `siginfo_t`, `struct sigaction`, `sigset_t`, `struct timespec` and `struct tm` are laid out member for member like glibc's, and either set of headers may be included first.
+- `va_list` is compatible with glibc's `__gnuc_va_list`.
+- `pthread_*` types come from glibc.
+- Strict `-std=c23` with glibc's POSIX headers is not covered; use `gnu23`.
+
+## Feature test macros
+
+By default (`-std=c23`) the bundled headers declare only the names of the C standard. POSIX and GNU names appear under the same feature test macros glibc's `<features.h>` uses, so a program means the same thing with the bundled and with glibc's headers:
+
+| Level | Turned on by | Names it adds (examples) |
+|---|---|---|
+| ISO | always | the C23 names only |
+| POSIX.1b | `_POSIX_C_SOURCE >= 199309L`, `_XOPEN_SOURCE >= 500` | `clock_gettime`, `nanosleep`, `strtok_r`, `fileno`, `fdopen`, `popen`, `realpath`, `mkstemp`, `random`, `off_t`, `ssize_t` |
+| POSIX.1-2001 | `_POSIX_C_SOURCE >= 200112L`, `_XOPEN_SOURCE >= 600` | `clock_nanosleep`, `setenv`, `unsetenv`, `posix_memalign` |
+| POSIX.1-2008 | `_POSIX_C_SOURCE >= 200809L`, `_XOPEN_SOURCE >= 700` | `strnlen`, `strsignal`, `stpcpy`, `getline`, `dprintf`, `open_memstream`, `mkdtemp`, `newlocale` and `locale_t`, the `*_l` functions |
+| MISC | `_DEFAULT_SOURCE`, `_GNU_SOURCE`, or a GNU mode (`-std=gnu23` and the like) with no `_POSIX_C_SOURCE` or `_XOPEN_SOURCE` | `strlcpy`, `strlcat`, `explicit_bzero`, `isascii`, `tempnam`; implies POSIX.1-2008 |
+| GNU | `_GNU_SOURCE` | `strchrnul`, `memrchr`, `strerror_r` (GNU form), `secure_getenv`, `strtod_l` |
+
+The GNU modes (`-std=gnu23`, `gnu17`, `gnu11`) therefore behave like glibc's default feature set (POSIX 2008 plus BSD and SVID names), not like `_GNU_SOURCE`. A program that needs `strchrnul` defines `_GNU_SOURCE`:
+
+```sh
+$ nyancc -std=gnu23 ftm.c
+nyancc: ftm.c:3:53: integer function: unknown identifier "strchrnul"
+$ nyancc -D_GNU_SOURCE ftm.c
+=b
+```
+
+The strict modes (`-std=c23`, `c17`, `c11`) also define `__STRICT_ANSI__`, as gcc does, so a strict program can define its own `random` or `strnlen` without a clash.
+
+`<signal.h>` is treated as a POSIX header: it declares `sigaction`, `kill` and the Linux signal numbers unconditionally.
+
+## Freestanding
+
+`-ffreestanding` sets `__STDC_HOSTED__` to 0 and selects the freestanding start-up convention (`_start` instead of `main`). The headers are the same files, and the functions you call must still be defined somewhere: either in your program, in NyanCC's bundled `<string.h>` and similar library pieces, or, if you link with `-o` without `-nostdlib`, in glibc. See [Objects and executables](./objects-and-executables.mdx#freestanding-executables).
+
+`-fhosted` switches back; `-emit-raw` defaults to freestanding.
+
+## Predefined macros
+
+The compiler predefines the standard macros (`__STDC__`, `__STDC_VERSION__`, `__STDC_HOSTED__`, ...) and a set of target macros (`__linux__`, `__aarch64__` or `__x86_64__`, `__LP64__`, `__SIZEOF_INT__`, `__BYTE_ORDER__`, `__CHAR_UNSIGNED__`, the `__SIZE_TYPE__` family and so on). They follow `-target`, not the host. `-undef` removes the target macros but keeps the standard ones. `__STDC_VERSION__` follows `-std=`: `202311L` for C23, `201710L` for C17 and `201112L` for C11. By default NyanCC does **not** define `__GNUC__` or the non-reserved `linux`, `unix` and `i386`. `-fgnuc-version=MAJOR[.MINOR[.PATCH]]` (any dialect) defines `__GNUC__`, `__GNUC_MINOR__`, `__GNUC_PATCHLEVEL__` and `__VERSION__`, so that headers take their gcc paths; only the macros change, since NyanCC is not gcc.
+
+`-D` and `-U` can change every macro except the ones the standard forbids (`__STDC_VERSION__`, `__FILE__`, `__has_include` and so on): `-D__STDC_VERSION__=1` is an error, not a warning as in gcc.
+
+`__FILE__` expands to the path you gave (`sub/a.c`, and `sub/h.h` for a header found next to it; `<stdin>` for standard input), as in gcc. Bundled headers show `standard/<path>`. Diagnostics use the same names.
+
+The full list is in [Implementation-defined behaviour](../reference/implementation-defined.mdx).

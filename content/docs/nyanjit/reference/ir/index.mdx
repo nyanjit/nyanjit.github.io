@@ -1,0 +1,146 @@
+---
+title: IR specification
+description: The NyanJIT intermediate representation that every front end hands to the compiler.
+---
+
+This reference specifies `github.com/nyanjit/nyanjit/ir`: the program form that every front end hands to `compile`. A front end is either the [`nyanjit.Builder`](../../builder/overview.mdx) or your own code that emits IR directly (see [Emitting IR directly](../../advanced/raw-ir.mdx)). The reference covers program structure, value numbering, types, every opcode, blocks and control flow, the dominance rule, scopes and variables, ordering of effects, validation and backend limits.
+
+<Callout type="info" title="Status of the API">
+  NyanJIT is not published as a tagged release yet, and the exported API may still change. This reference describes the current IR. Where behavior depends on the target architecture or CPU, the text says so. Anything it does not specify is unspecified, even if one backend happens to behave consistently today.
+</Callout>
+
+## Pages
+
+<Cards>
+  <Card title="Types" href="/nyanjit/reference/ir/types">Scalars, vectors, masks and native-width values.</Card>
+  <Card title="Signatures" href="/nyanjit/reference/ir/signatures">Call-boundary words, several results and integer extension rules.</Card>
+  <Card title="Integer operations" href="/nyanjit/reference/ir/integer">Parameters, constants, arithmetic, bit operations, shifts and width changes.</Card>
+  <Card title="Floating point" href="/nyanjit/reference/ir/floating-point">IEEE 754 operations, conversions and comparisons.</Card>
+  <Card title="Memory" href="/nyanjit/reference/ir/memory">Loads, stores, atomics, prefetch and stack areas.</Card>
+  <Card title="Calls and system calls" href="/nyanjit/reference/ir/calls">C calls, Go calls, system calls, effects and tail calls.</Card>
+  <Card title="Vectors and masks" href="/nyanjit/reference/ir/vectors">Portable SIMD operations.</Card>
+  <Card title="Scopes and variables" href="/nyanjit/reference/ir/scopes-and-variables">Mutable storage and nested scopes.</Card>
+  <Card title="Blocks and control flow" href="/nyanjit/reference/ir/control-flow">Labels, terminators, block parameters and the dominance rule.</Card>
+  <Card title="Predicates" href="/nyanjit/reference/ir/predicates">Branch conditions and their limits.</Card>
+  <Card title="Checkpoints, frame values and pointer stores" href="/nyanjit/reference/ir/runtime-operations">Operations that touch the runtime and the call stack.</Card>
+  <Card title="Effects and validation" href="/nyanjit/reference/ir/effects-and-validation">Ordering, snapshots and what validation checks.</Card>
+  <Card title="Backend limits" href="/nyanjit/reference/ir/limits">Numeric limits that lowering reports.</Card>
+</Cards>
+
+## Programs
+
+A `Program` is a mutable, target-independent function.
+
+| Field | Meaning |
+|---|---|
+| `Instructions` | The instruction sequence. An instruction's index is its value ID. |
+| `Signature` | The entry's `abi.Signature`: `Params`, one word per `OpParam` in order, and `Results`, the words every return returns. A nil list is derived. See [Signatures](./signatures.mdx). |
+| `Result` | Straight-line programs: the value returned. Control programs: `-1`, or any value-producing instruction (it is not what the function returns; `TermReturn` steps are). |
+| `ResultParts` | Straight-line programs only: the values of a return of several result words, 2 to 32 with `ResultParts[0] == Result`. These are a 128-bit result's `[low, high]` 64-bit halves, or a Go-ABI function's results. Empty for a single-word result. |
+| `Control` | Labeled control flow (see [Blocks and control flow](./control-flow.mdx)), or nil for a straight-line program. |
+| `Variables`, `ScopeExits` | Scoped mutable storage and nested scopes (see [Scopes and variables](./scopes-and-variables.mdx)). Both are optional. |
+| `StackAreas` | Fixed-size stack areas that `OpStackAddress` addresses by index (see [Memory](./memory.mdx#stack-areas)). Optional. |
+| `Finalizers` | Optional `backend.Finalizers` that release host resources the code reaches through compiled-in addresses, such as memory pinned by `nyanjit.ValueCell`. Every `Code` built from the program shares one count. The list runs once, last registered first, when the last of those Codes is closed, and binding afterwards returns `execution.ErrClosed`. `Clone` shares the list rather than copying it. Each `Segment` carries the Finalizers registered in it, and the function's list appends them in order. Not part of any wire format. |
+| `ParameterTypes` | Optional host Go aggregate types for the entry parameters (`reflect.Type` of a struct, array, slice or pointer; nil entries are raw scalars). When present it has exactly one entry per `OpParam`. It describes how an executable `Func` wrapper passes arguments, and is not part of any wire format. |
+| `HostPointerBits` | 0 for a program valid for every target, or the pointer width, 32 or 64, of the Go process whose type layouts or addresses the program embeds. Resolving, lowering or interpreting it at another pointer width is an invalid function (see [Native values](./types.mdx#native-values)). `(*SealedProgram).HostPointerBits()` returns it. |
+
+A straight-line program (`Control == nil`) is one block. It returns the scalar value `Result`, or the values `ResultParts`.
+
+### Sealing
+
+Compilers read programs through `ir.Input`:
+
+- `ir.Seal(p)` validates a detached copy of `p` and returns an immutable `*SealedProgram`. Later edits to `p` have no effect on it.
+- `ir.SealOwned(p)` validates `p` and takes ownership without copying. Do not use `p`, or any slice reachable from it, afterwards.
+- `(*SealedProgram).Clone()` returns an independent, editable `*Program`.
+- `SealedProgram` accessors (`Instructions`, `Variables`, `ScopeExits`, `Control`, `ResultParts`, `ParameterTypes`, `Finalizers`, `StackAreas`) return borrowed storage. Read it, never modify it.
+- A `SealedProgram` is safe for concurrent use. A `*Program` passed directly to a compiler entry point is sealed afresh on each call.
+
+### Analysis
+
+`(*SealedProgram).Analysis()` provides `ScopeAt`, `Scopes`, `ScopeIndex`, `ScopeBounds`, `Parent`, `Bounds`, `Locals`, `VarUses`, `VarSets`, `VariableUsed`, `Uses`, `LastUse`, `ParamIndex`, `EntryParamBits`, `HasLoop`, `IsFloating`, `FloatingVariables`, `LabelFloating` and `Dominates`. Some analyses are computed lazily and cached on first use. Positions are instruction indices, and position `len(Instructions)` is the end of the program. Slice and map results are borrowed. `ir.Analyze(p)` provides the same analyses without validating `p`. The program must already be valid and must not change while the analysis is in use.
+
+`Dominates(a, b)` reports whether instruction `a` dominates instruction `b`:
+
+- within one block, `a <= b`;
+- for an unreachable `b`, always true;
+- otherwise, whether `a`'s block dominates `b`'s.
+
+### Building programs
+
+A front end can fill in a `Program` directly, use the `nyanjit.Builder` (which scopes values and Vars for it), or use `ir.ProgramBuilder`, a thin appender for SSA-style front ends. The Builder gives labels no parameters: its programs merge values that differ by path through Vars, and use block parameters only internally. `ProgramBuilder` keeps block parameters.
+
+| Method | Purpose |
+|---|---|
+| `NewProgramBuilder()` | Starts a program with an empty entry block, `Entry()`. |
+| `Param(entry, word)` | Declares a function parameter in the entry block, described by an `abi.Word`, and returns its ID. |
+| `Results(words...)` | Declares the words every return returns. Without it, each returned value is a `WordUnsigned` word of its width. |
+| `NewBlock(paramTypes...)` | Creates a block with parameters. |
+| `BlockParam(block, i)` | Returns the ID of parameter `i` of a block. |
+| `Var(entry, type, initial...)` | Declares a mutable root-scope Var, set to its initial value IDs (one per part) at the current end of the open entry block, and returns its index. |
+| `Append(block, instruction)` | Adds an instruction to any open block and returns its ID. Operands are earlier IDs. `OpGet` and `OpSet` may name Vars declared with `Var`. Nested scopes are not available. |
+| `Jump`, `Branch`, `Switch` | Terminate a block with a jump, a conditional branch (with a `PredicateExpr` over IDs) or a switch. |
+| `Return(block, values...)` | Terminates a block with a return of 1 to 32 values matching the declared `Results`. |
+| `TailCall(block, target, args...)` | Terminates a block with a `TermTailCall`. |
+| `Resume(block, record, value, key)` | Terminates a block with a `TermResume` (see [Checkpoints](./runtime-operations.mdx#checkpoints)). |
+| `Seal()` | Drops the blocks unreachable from the entry, lays the rest out in reverse postorder so dominators come first, numbers the instructions in that order and seals the program. A `*ValidationError` from it carries the builder's ID in `Index`. |
+
+The builder checks operand IDs and edge argument counts as it goes, keeps the first error, and `Seal` returns it. A `ProgramBuilder` is not safe for concurrent use and cannot be used after `Seal`.
+
+## Values and numbering
+
+- **Value IDs.** Every instruction occupies one index, and an instruction that produces a value is referred to by that index. `Opcode.ProducesValue` says which opcodes produce one. Every opcode does except `OpSet`, `OpScopeEnter`, `OpScopeLeave`, `OpStore8`, `OpStore16`, `OpStore32`, `OpStore64`, `OpStorePointer`, `OpVStore`, `OpAtomicStore`, `OpFence`, `OpPrefetch`, `OpCheckpointStart` and `OpHint`.
+- **Operands.** `A`, `B`, `C` and `Args` hold operand value IDs. Each operand must name a value-producing instruction with a lower index than the user. Where the user is in a different block from the definition, the [dominance rule](./control-flow.mdx#the-dominance-rule) also applies.
+- **Defined once.** Values are immutable. Mutable state lives in [Vars](./scopes-and-variables.mdx) or, in raw IR, is passed between blocks as label parameters.
+- **Unused fields.** An opcode's unused fields must be zero or empty. This covers `A`, `B`, `C`, `Imm`, `Args`, `Data`, `Symbol`, `Variable`, `Effect`, `Contract`, `Aligned` and a non-native `ByteOrder`. `EntryReg` must be 0, or -1 on `OpLabelParam`. The compiler assigns registers; source IR never names them.
+
+## Instruction fields
+
+An `ir.Instruction` has these fields. Each opcode uses a subset.
+
+Construct instructions with keyed literals. The compact layout places `Op` and `Bits` before `Data`, so code that uses positional literals or fixed field offsets must account for that. Field order has no effect on IR semantics.
+
+| Field | Meaning |
+|---|---|
+| `Op` | The opcode. |
+| `Type` | The result type, required for vectors and masks (see [Types](./types.mdx#instruction-types)). |
+| `Bits` | Scalar width, or vector lane width. 0 means 64. |
+| `A`, `B`, `C` | Operand value IDs. |
+| `Imm` | An immediate: a constant, a shift count, a lane index, a condition, a part index and so on. |
+| `Args` | Operand value IDs of variable length (calls, scope entry, checkpoints). |
+| `Data` | Constant bytes (`OpVConst`, the index bytes of `OpVShuffle`). |
+| `Symbol` | A symbolic constant, resolved at compile or link time (`OpConst`). |
+| `Variable` | The Var index of `OpGet` and `OpSet`. |
+| `ByteOrder`, `Aligned` | Byte order and alignment promise of memory operations. |
+| `Contract` | Permits fused multiply-add contraction on `OpFAdd`. |
+| `Effect`, `Signature` | Call effect and call signature on `OpCallC` and `OpCallGo`. |
+
+## Opcode map
+
+The opcodes, branch conditions and byte orders are defined in package `op`, which the backend layers share. `ir` re-exports the source operations (`ir.OpAdd` is `op.OpAdd`), so IR code needs only `ir`.
+
+| Group | Opcodes | Page |
+|---|---|---|
+| Parameters and constants | `OpParam`, `OpConst`, `OpLabelParam` | [Integer operations](./integer.mdx#parameters-and-constants) |
+| Integer arithmetic and bits | `OpAdd`, `OpSub`, `OpMul`, `OpAnd`, `OpOr`, `OpXor`, `OpAddScaled`, `OpMulHigh`, `OpMulHighSigned`, `OpCarryAdd`, `OpBorrowSub`, `OpAddWithCarry`, `OpSubWithBorrow`, `OpLeadingZeros`, `OpTrailingZeros`, `OpOnesCount`, `OpSelect`, `OpDiv`, `OpDivSigned`, `OpRem`, `OpRemSigned`, `OpCompare`, `OpMinSigned`, `OpMinUnsigned`, `OpMaxSigned`, `OpMaxUnsigned` | [Integer operations](./integer.mdx#integer-arithmetic-and-bitwise-operations) |
+| Shifts and width changes | `OpShiftLeft`, `OpShiftRight`, `OpShiftRightArithmetic`, `OpRotateLeft`, `OpRotateRight`, the `...By` forms, `OpCastUnsigned`, `OpSignExtend`, `OpReverseBytes` | [Integer operations](./integer.mdx#shifts-rotations-and-width-changes) |
+| Floating point | `OpFAdd`, `OpFSub`, `OpFMul`, `OpFDiv`, `OpFMA`, `OpFSqrt`, `OpFConvert`, `OpFFromSigned`, `OpFFromUnsigned`, `OpFToSigned`, `OpFToUnsigned`, `OpFCompare`, `OpFMin`, `OpFMax`, `OpFProductError` | [Floating point](./floating-point.mdx) |
+| Memory | `OpLoad8`, `OpLoad16`, `OpLoad32`, `OpLoad64`, `OpStore8`, `OpStore16`, `OpStore32`, `OpStore64`, `OpPrefetch`, `OpStackAddress` | [Memory](./memory.mdx) |
+| Atomics | `OpAtomicLoad`, `OpAtomicStore`, `OpAtomicAdd`, `OpAtomicAnd`, `OpAtomicOr`, `OpAtomicXor`, `OpAtomicSwap`, `OpAtomicCompareSwap`, `OpFence` | [Memory](./memory.mdx#atomics) |
+| Calls | `OpCallC`, `OpCallGo`, `OpCallResult`, `OpSyscall` | [Calls and system calls](./calls.mdx) |
+| Vectors and masks | `OpVLoad`, `OpVStore`, `OpVConst`, `OpVZero`, `OpVSplat`, `OpVExtract`, `OpVInsert`, `OpVInsertZero`, `OpVCompare`, `OpVFCompare`, `OpVMaskBits`, `OpVMaskVector`, `OpVReinterpret`, `OpVNarrowSigned`, `OpVNarrowUnsigned`, `OpVShuffle`, `OpVExtendUnsigned`, `OpVExtendSigned` | [Vectors and masks](./vectors.mdx) |
+| Variables and scopes | `OpGet`, `OpSet`, `OpScopeEnter`, `OpScopeLeave` | [Scopes and variables](./scopes-and-variables.mdx) |
+| Inline functions | `OpIntrinsic`, `OpVZeroUpper`, `OpVZeroAll` | [Vectors and masks](./vectors.mdx#inline-function-operations) |
+| Hints | `OpHint` | [Memory](./memory.mdx#hints) |
+| Faulting accesses | `OpFaultAddress`, and the `TermAccess` terminator | [Memory](./memory.mdx#faulting-accesses) |
+| Runtime operations | `OpCheckpoint`, `OpCheckpointStart`, `OpReturnAddress`, `OpFrameAddress`, `OpStorePointer` | [Checkpoints, frame values and pointer stores](./runtime-operations.mdx) |
+
+Many opcodes also have vector forms. The integer and floating-point opcodes work lane-wise on vector types, as described on the [vectors page](./vectors.mdx).
+
+## Conventions
+
+- `w` is the instruction's width: `Bits`, or 64 when `Bits == 0`.
+- "Same width" means the operand's width must equal `w`. Validation checks these widths.
+- Arithmetic wraps modulo 2^w. There is no checked overflow.
+- No operation traps, except a division with `DivisionUnchecked` semantics on the inputs it excludes (see [Integer operations](./integer.mdx#division-semantics)).
+- Atomic operations require a naturally aligned address. A misaligned one breaks a validity rule, like an invalid address, and is not an operation that traps (see [Memory](./memory.mdx#atomics)).

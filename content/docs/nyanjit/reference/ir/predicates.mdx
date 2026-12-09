@@ -1,0 +1,58 @@
+---
+title: Predicates
+description: Branch predicate trees, comparison conditions, anchors and the size limit.
+---
+
+A `TermBranch` step carries a `Predicate`, a `*PredicateExpr` tree, or a DAG, since subtrees may be shared.
+
+| Kind | Meaning |
+|---|---|
+| `PredicateCompare` | `Value <Condition> Other` when `WithValue`, else `Value <Condition> Immediate`. |
+| `PredicateAnd`, `PredicateOr` | Short-circuit conjunction or disjunction of `Left` and `Right`. |
+| `PredicateNot` | Negation of `Left`. `Right` must be nil. |
+
+## Conditions
+
+`Condition` is a `BranchCondition`.
+
+| Kind of comparison | Conditions |
+|---|---|
+| Equality | `BranchEqual`, `BranchNotEqual` |
+| Signed | `BranchLess`, `BranchGreaterEqual`, `BranchLessEqual`, `BranchGreater` |
+| Unsigned | `BranchBelow`, `BranchAboveEqual`, `BranchBelowEqual`, `BranchAbove` |
+
+## Operands
+
+Comparison operands must be scalars of at most 64 bits, and `Other` must have the same type as `Value`. Every operand of a comparison (`Value`, `Other`, `Anchor`) must be listed in the step's `Values`.
+
+`HasAnchor`/`Anchor` names the arithmetic value whose flags the comparison mirrors (for example, the carry of an `OpAdd`), so a target may reuse those flags. It does not change the result. `Builder.Carry` anchors an unsigned `Below`/`AboveEqual` comparison. `Builder.Overflow` anchors:
+
+- `IsNegative((a^s)&(b^s))` for a sum `s = a+b`;
+- `IsNegative((a^b)&(a^s))` for a difference;
+- `MulHighSigned(a,b) != p>>(w-1)` for a product `p` (narrower than 64 bits, `0 - (p >> (w-1))` with a logical shift).
+
+A target reuses the anchor's overflow flag (`machine.BranchOverflow`) only after checking that shape against the anchor's operands.
+
+## Comparison width
+
+Comparisons read the operands' register image: narrow values zero-extended, compared at the target's register width (64 bits, or 32 on 386, where 64-bit values are compared as pairs). A signed condition on an operand narrower than 64 bits therefore depends on the target. Sign-extend such operands to 64 bits (`OpSignExtend` with `Bits == 0`) or to native width (`Bits == NativeWidth`, which fills the register on every target) first. `Builder.Compare` and `CompareImmediate` extend to native width, so on 386 a 32-bit operand stays one register. Unsigned and equality conditions on zero-extended narrow values agree everywhere.
+
+## Immediates
+
+`Immediate` is used as its 64-bit two's-complement pattern. Keep immediates within the operand's range: for equality and unsigned conditions on an operand narrower than 64 bits, validation rejects an immediate outside `[0, 2^w-1]`. The Builder turns unsigned immediates above 4095 on narrow operands into constants.
+
+Any immediate is accepted otherwise. When a target cannot encode it in a compare, lowering loads it into a free register, or, if none is free, stages the comparison's operands through the stack.
+
+## Predicate values
+
+`Builder.PredicateValue(p, w)` turns a predicate into a 0/1 value of `w` bits. Each comparison node becomes an `OpCompare` at its operands' width, `And` and `Or` become `OpAnd` and `OpOr`, and `Not` becomes an `OpXor` with 1. Both sides of a short circuit are evaluated, which is unobservable because comparison leaves are pure. `Builder.CompareValue` emits one `OpCompare`.
+
+Selection fuses an `OpSelect` whose condition is a single-use `OpCompare` into the comparison and a flag-reading select (`CMOVcc`, `CSEL`, `isel`) on the targets that have one.
+
+## Size limit
+
+A predicate's expanded size counts each use of a shared subtree. It is limited to `MaxPredicateNodes` (16,384), both per predicate and summed over all of a program's predicates. Each case of a `TermSwitch` counts as one node, in the switch and in the program's sum.
+
+A larger program fails validation with `ErrPredicateLimit`. Compiling it, or building it with a Builder, returns a `compile.LimitError` of kind `LimitPredicateNodes`. Cycles are invalid. Predicate walks use explicit worklists, so depth is unlimited. Lowering expands shared subtrees node by node.
+
+The optional `opt.SharedPredicates` pass (see [Optimizer](../../compiler/optimizer.mdx)) can share comparison blocks or simplify a shared predicate to a constant before compilation. Validation precedes every pass, so the expanded-size budget applies to the program as written.

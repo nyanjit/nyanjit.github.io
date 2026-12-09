@@ -1,0 +1,125 @@
+---
+title: Signal safety
+description: How NyanCC rejects calls to async-signal-unsafe functions from signal handlers at compile time, where it can, and stops the program at run time where it cannot.
+---
+
+C allows a signal handler to call very little: `abort`, `_Exit`, `quick_exit`, `signal` for the signal being handled, lock-free atomics, and accesses to `volatile sig_atomic_t` objects. POSIX adds its list of async-signal-safe functions. Anything else, `printf` and `malloc` above all, is undefined if the signal interrupted code that was not async-signal-safe itself.
+
+NyanCC checks handlers against that list. A call that is provably outside it is a compile-time error that names the call chain. A call it cannot see statically (through a pointer) stops the program when it runs inside a handler. Nothing continues silently.
+
+## What the compiler reports
+
+```c title="sig.c"
+#include <signal.h>
+#include <stdio.h>
+
+static volatile sig_atomic_t got;
+
+static void note(int sig) { printf("signal %d\n", sig); }
+
+static void on_int(int sig) {
+    got = sig;
+    note(sig);
+}
+
+int main(void) {
+    signal(SIGINT, on_int);
+    raise(SIGINT);
+    return got != SIGINT;
+}
+```
+
+```text
+nyancc: sig.c:6:29: call to "printf" in a signal handler: it is not on the list of async-signal-safe functions (C 7.14.1.1p5, POSIX.1 Signal Concepts)
+	call chain from signal handler "on_int" (passed to signal at sig.c:14:5):
+		on_int
+		-> note (called at sig.c:10:5)
+		-> printf (called at sig.c:6:29)
+```
+
+The checks run in every mode, including `-fsyntax-only`.
+
+### What counts as a handler
+
+A function is a handler if it is passed to `signal`, stored in `sa_handler` or `sa_sigaction` (by assignment, in an initializer, or in a compound literal of `struct sigaction`), or marked `[[nyancc::signal_handler]]`.
+
+### What a handler may call
+
+The compiler walks the direct calls reachable from each handler across all translation units of the program, through clean-up functions and `defer` bodies too. Each callee is classified in this order:
+
+1. A user attribute: `[[nyancc::async_signal_safe]]` allows the function, `[[nyancc::async_signal_unsafe]]` forbids it.
+2. A definition in the program: the check descends into it.
+3. The allowed list for functions the program does not define: the union of C 7.14.1.1p5 (`abort`, `_Exit`, `quick_exit`, `signal`, `atomic_flag_*`, the fences), the POSIX.1-2017 table of async-signal-safe functions (`write`, `read`, `_exit`, `kill`, `sigaction`, `sigprocmask`, `open`, `close`, `sem_post`, ...), the POSIX.1-2024 string and memory functions (`memcpy`, `strlen`, ...), `sigsetjmp` and `siglongjmp`, and the C23 `stdc_*` bit utilities.
+
+Anything else, including every library function NyanCC does not know, is an error. Details:
+
+- `errno` access is allowed. The handler runs behind an entry thunk that saves and restores `errno`, so a handler cannot change the `errno` of the code it interrupted.
+- `malloc`, `free`, `printf`, `fprintf`, `fflush`, `exit`, `atexit`, `getenv`, `strerror` and `localtime` are errors.
+- `setjmp` is unsafe. `longjmp` and `_longjmp` in a handler are errors that point to `siglongjmp` with `sigsetjmp`.
+- `raise` (the NyanCC one from [`<stdunwind.h>`](./cleanup-and-unwinding.mdx)) is allowed only when a `try` that matches is inside the handler; it is an error when no function on the chain has a `try`.
+- A declaration can carry the assertion for a function NyanCC cannot see into:
+
+```c
+[[nyancc::async_signal_safe]] long syscall(long, ...);
+```
+
+`[[nyancc::async_signal_unsafe]]` on a declaration, also of a library function, forbids it. The attributes apply to functions only, take no arguments, cannot be given together, and are merged across the declarations of an external name. The GNU spellings are `__attribute__((nyancc_signal_handler))`, `nyancc_async_signal_safe` and `nyancc_async_signal_unsafe`.
+
+### Naming functions from outside the source
+
+When you cannot edit a header, name the functions on the command line instead:
+
+```sh
+nyancc -c -fasync-signal-safe=SetLatch,/^Handle.*Interrupt$/ backend.c
+nyancc -c -fasync-signal-safe-list=safe-functions.txt backend.c
+```
+
+A function that an entry names has exactly the effect of `[[nyancc::async_signal_safe]]` on every declaration of that name, in every unit of the program, including `static` functions. An entry is an exact C name or a regular expression between slashes (Go RE2 syntax, matched against the whole name). A list file has one entry per line and `#` starts a comment. In a configuration file the keys are `f.async-signal-safe` and `f.async-signal-safe-list`. The lists accumulate over the command line.
+
+An entry that matches no declared function gets the warning `async-signal-safe-unmatched`, so a typo cannot pass for a policy. Each translation unit is compiled alone, so a unit that does not mention a listed name also prints it; `-Wno-async-signal-safe-unmatched` silences it. A function that an entry names and that is declared `[[nyancc::async_signal_unsafe]]` is an error. From Go, the fields are `Config.AsyncSignalSafe` and `SourceOptions.AsyncSignalSafe`.
+
+### POSIX declarations
+
+`<signal.h>` declares `sigaction`, `struct sigaction` (glibc's 152-byte layout), `siginfo_t` (`si_signo`, `si_errno`, `si_code`, `si_pid`, `si_uid`, `si_addr`), the signal-set functions, `sigprocmask`, `sigsuspend`, `sigpending`, `kill`, `pid_t`, the Linux numbers of the POSIX signals and the `SA_*` flags. NyanCC bundles no `<unistd.h>`: declare `write`, `read`, `getpid`, `_exit`, `pause`, `sleep`, `alarm` and the other POSIX calls a handler uses yourself (the JIT resolves them against the C library when the declaration agrees), or compile against glibc's headers with [`-isystem`](../guides/headers-and-libc.mdx).
+
+## What stops the program at run time
+
+Where the compiler cannot prove anything (a call through a function pointer, a handler passed through a parameter, a function that is both a handler and called normally) the check moves to run time:
+
+```c
+static void (*sink)(const char *) = (void (*)(const char *))puts;
+static void on_usr1(int sig) { sink("in handler"); }
+```
+
+```text
+nyancc: async-signal-safety: call to 'puts' from a signal handler: it is not async-signal-safe
+```
+
+The process then ends by SIGABRT (shell status 134).
+
+How it works:
+
+- `signal` and `sigaction` of a hosted program are NyanCC's wrappers. They install an entry thunk in front of your handler, which saves and restores `errno` and counts the handlers running in the thread. They return the handler you installed, not the thunk.
+- In a program that installs handlers, functions whose address is taken and functions reachable from a handler call a check before each call to a function not on the list. While no handler runs the check is one load and one branch (about 1 ns).
+- Calls through a pointer from such functions are compared against a table of the unsafe functions whose address the program takes.
+- The bundled `qsort`, `bsearch`, `call_once` and the C23 `printf` fallbacks check themselves. An `[[nyancc::async_signal_safe]]` assertion silences the compiler, not these.
+- Code that no handler reaches and nothing takes the address of carries no check, and a program that installs no handler compiles unchanged.
+
+## Interaction with the other features
+
+- `sigsetjmp` records the thread's handler depth and `siglongjmp` restores it, so jumping out of a handler with `siglongjmp` to a `sigsetjmp` buffer is the supported exit. `longjmp` out of a handler, or `siglongjmp` to a `setjmp` buffer, stops with `longjmp out of a signal handler: use siglongjmp with a buffer made by sigsetjmp`.
+- A `raise` in a handler needs a `try` inside the handler. The handler is entered from the thunk and pushes a boundary record, so a raise that nothing in the handler catches stops at the boundary, also when the interrupted code has a matching `try`.
+- With [`-funwind-longjmp`](./cleanup-and-unwinding.mdx#running-clean-ups-on-longjmp), a `siglongjmp` out of a handler runs the clean-ups of the handler's own scopes and of the interrupted frames before leaving.
+- A record pushed by an unwinding feature is written completely before the chain head is published, so a handler that arrives between any two instructions of a push or pop sees a consistent chain.
+
+## Limits
+
+- Handlers installed by native code (a library calling `sigaction` itself) and calling NyanCC functions are not wrapped: the run-time checks do not know they are in a handler. A function marked `[[nyancc::signal_handler]]` is checked at compile time but runs without the depth unless it was installed through the program's `signal` or `sigaction`.
+- A handler that calls a native function which calls an unsafe function internally is not seen. Callbacks made by native code that a handler calls (`qsort`'s comparator, a library's internals) are not seen either.
+- The table of unsafe addresses is per translation unit: a pointer to an unsafe library function created in one `-emit-object` object and called in another is not recognised.
+- A thread that never ran NyanCC code allocates the thunk's thread-local state on first use inside the handler, which is not async-signal-safe. The installing thread is prepared.
+- `thread_local` access and libatomic calls in a handler are not diagnosed.
+- A handler on an alternate signal stack (`SA_ONSTACK`) that registers a record (a clean-up scope, `defer` or `try`) can stop with `record lies below its inner record`. `<signal.h>` does not declare `sigaltstack`, `sigqueue`, `sigwait`, `pthread_sigmask` or real-time signals.
+- In run mode the program shares its process with the Go runtime, which has its own threads. A process-directed signal (`kill(getpid(), sig)`) is delivered to any thread of the process, not necessarily the calling one. Use `raise` or `pthread_kill` to signal the calling thread, or build with `-o`.
+- In a Go program that embeds NyanCC (`Program.RunMain`, `Program.Call`), Go's signal handling stays in place: an abort prints Go's crash report and exits with status 2 instead of dying by SIGABRT. The `nyancc` command restores SIGABRT's default action, so there an abort ends the process with status 134.
+- Freestanding programs have no `signal` library: only the compile-time check applies.

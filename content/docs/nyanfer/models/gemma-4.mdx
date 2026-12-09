@@ -1,0 +1,38 @@
+---
+title: Gemma 4 E4B IT
+description: Run the Gemma 4 E4B instruction-tuned text decoder on the CPU from a BF16 checkpoint.
+---
+
+Nyanfer runs the text decoder of Gemma 4 E4B IT: 42 layers with per-layer embeddings, local and global rotary embeddings, a 512-token sliding window, KV sharing in the final 18 layers, tied output weights and logit soft-capping.
+
+Only the text decoder is supported. Images and audio are not.
+
+## Checkpoint
+
+Use the original BF16 safetensors checkpoint, with `tokenizer.json` in the same directory. Nyanfer reads either one `model.safetensors` or an indexed set of shards. The executor checks the text configuration against the published E4B dimensions and rejects variants, such as mixture-of-experts layouts.
+
+## Run
+
+```sh
+./nyanfer -model /path/to/gemma-4-E4B-it -text 'What is 2 + 2?' -generate 16
+```
+
+`-text` is formatted as a single user turn in Gemma's chat format, and the model's reply is decoded and printed. Generation stops at the end-of-turn tokens or after `-generate` tokens.
+
+To replay fixed IDs, pass the full prompt, including the chat markers, with `-prompt`:
+
+```sh
+./nyanfer -model /path/to/gemma-4-E4B-it \
+  -prompt 2,105,2364,107,3689,563,236743,236778,900,236743,236778,236881,106,107,105,4368,107 \
+  -generate 3
+```
+
+This prints `token=<id> logit=<value>` for each step and consumes exactly the IDs you gave.
+
+## Backend
+
+CPU only. `-cuda` is rejected with `-cuda is only available for Qwen4 and Nemotron`.
+
+## Memory and limits
+
+Each process prepares the whole model in memory. Plan for tens of GiB of RAM. Requests are limited to 131,072 positions. Gemma's sliding-window layers keep a 512-token window; global layers keep full history, and the later layers that share KV reuse earlier layers' rows within one sequence. See [KV cache and prefix reuse](../guides/kv-cache.mdx).

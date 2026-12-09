@@ -1,0 +1,102 @@
+---
+title: Benchmarking
+description: Run the end-to-end harness that pairs Nyanfer with a vLLM reference, choose checks, and read the JSON timing reports.
+---
+
+The end-to-end (E2E) harness runs Nyanfer's paired checks, collects logs and writes one JSON timing report per check. Each check runs the same workload through Nyanfer and through vLLM and records both durations.
+
+The harness measures **execution parity under controlled conditions**, not serving throughput. It excludes tokenization, CLI start-up, model load and vLLM scheduling from the timed regions.
+
+## Requirements
+
+Run on Linux, from the `nyanfer` directory, with the sibling checkouts described in [Installation](../installation.mdx). The Makefile target builds the `nyancc-e2e` runner from the NyanCC checkout (`../nyancc/cmd/nyancc-e2e`) and runs a Starlark scenario with it. It also needs:
+
+- a working systemd user manager (`systemd-run --user --scope`), which applies a memory limit;
+- `flock`, Go and a C compiler;
+- a vLLM environment for the paired checks: `make setup-vllm` for CPU, or `VLLM_CUDA_PYTHON` for CUDA.
+
+The runner holds a shared lock so only one heavy job runs at a time. It limits each job to 12 GiB of memory by default. The full Gemma 4 and Nemotron comparisons use a larger limit, because the CPU reference expands the weights. No checkpoints are downloaded or copied. Set `SMOLLM2_DIR` if your SmolLM2 checkpoint is not at `~/models/SmolLM2-135M`.
+
+## Run it
+
+```sh
+make e2e NYANFER_CHECKS="unit race vet"    # no model or Python needed
+make setup-vllm                            # once, for CPU comparisons
+make e2e                                   # unit and model (the default)
+make e2e NYANFER_CHECKS=text NYANFER_CPU=19
+make e2e NYANFER_CHECKS="gemma4-decode nemotron-decode" NYANFER_CPU=19
+```
+
+`NYANFER_CHECKS` is a space-separated list of checks. The default is `unit model`. `NYANFER_CPU` optionally pins the run to a CPU list (use a core from your allowed affinity list). `E2E_TARGET` selects the target and defaults to `local`; only the local Linux target is wired in.
+
+Unknown or duplicate check names, skipped cases, missing required test passes and missing paired timings all fail the scenario.
+
+## Checks
+
+| Check | What it runs | Extra inputs |
+|---|---|---|
+| `unit`, `race`, `vet` | Go tests, the race detector, static analysis | none |
+| `model` | SmolLM2 generation and the CLI on a fixed prompt, including cache-reuse behaviour | CPU vLLM |
+| `text` | Five text requests through one CLI process: a support conversation with a follow-up, a Python completion, a newsletter summary and Japanese Q&A | CPU vLLM, `tokenizers`, a tokenizer file |
+| `tools` | A scripted tool-call loop with canned results, replayed against vLLM | same as `text` |
+| `matrix` | The `model` check plus deterministic prompts of several lengths | CPU vLLM |
+| `long` | SmolLM2 prefill, warm-prefix and decode at 255, 256, 257 and 512 tokens | CPU vLLM |
+| `projection` | SmolLM2 Q, QKV, vocabulary and attention kernel cases | CPU vLLM |
+| `gemma4-decode` | Full Gemma 4 text decoder: prefill and cached steps | `GEMMA4_DIR` or the default path |
+| `nemotron-decode` | Full Nemotron text decoder: prefill and cached steps | `NEMOTRON_DIR` or the default path |
+| `nemotron-cuda-scan` | Nemotron with CPU and CUDA Mamba-2 scans against one CPU reference | CUDA runtime |
+| `nemotron-engine` | Nemotron CUDA against the vLLM CUDA engine | `NEMOTRON_DIR`, `VLLM_CUDA_PYTHON`, CUDA |
+| `cuda-model` | Llama 3.2 3B and Phi-4 mini with CUDA projections | `LARGE_MODELS_DIR` |
+| `qwen4-cpu`, `qwen4-cuda`, `qwen4-hybrid` | Qwen4 projection, head and expert benchmarks | `QWEN4_FIXTURE` |
+| `nemotron-cpu`, `nemotron-cuda` | Nemotron projections on captured or synthetic inputs | `NEMOTRON_DIR` |
+
+Each check's own Makefile target is also available, for example `make bench-gemma4-decode` or `make bench-qwen4-decode`. They run `make bench` with a test pattern.
+
+### Text checks
+
+The `text` check saves its prompts in `text-cases.json`, drives the compiled CLI, and verifies the output IDs and the reported cache hits against vLLM. To add a prompt, edit the ordered `text_cases` list in `e2e/scenarios/nyanfer.star`. Set `parent` to an earlier case name for a follow-up and `cached` to the expected number of reused tokens. SmolLM2-135M is a base model, so the prompts are plain text. These tests check parity, not answer quality.
+
+### Optional switches
+
+| Variable | Effect |
+|---|---|
+| `REQUIRE_PARITY=1` | Fails if the throughput ratio falls below the 0.90 threshold on any full-model prefill, warm-prefix or decode measurement. |
+| `NEMOTRON_TENSOR_BF16=1` | Runs the Nemotron engine check with BF16 tensor-core projections on SM120 and SM121. |
+| `NEMOTRON_EXTENDED=1` | Adds longer calendar and shipping continuations to the Nemotron engine check. |
+| `QWEN4_EXTENDED=1`, `QWEN4_LONG=1`, `QWEN4_REPEATS=N` | Add prompts or repeats to the Qwen4 decoder benchmark. |
+
+## Output
+
+The runner prints the run directory. Inside it, under a `nyanfer/` subdirectory:
+
+- `cmd-*.log` holds the raw output of each command.
+- `<check>.json` is written for each successful paired check.
+- Some checks add extra files, such as `transcript.json` for `text` and `tools`.
+
+Each timing entry in the JSON has:
+
+| Field | Meaning |
+|---|---|
+| test name | The Go test that produced it |
+| two durations | Nyanfer's and vLLM's, in nanoseconds |
+| source line | Where the test records it |
+| `speedup` | `vllm_ns / nyanfer_ns`. Values above 1 favour Nyanfer. |
+
+Compare like with like. Component and mixture-of-experts replay timings measure isolated pieces and are not full-generation throughput, and the JSON scope field states whether a comparison is an operator comparison. Compare results only for the same device, dtype and workload.
+
+## Running benchmarks without the harness
+
+Every paired check is a Go test, so you can run one directly through `make bench`:
+
+```sh
+OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 HF_HUB_OFFLINE=1 \
+  LARGE_MODELS_DIR="$HOME/models" taskset -c 19 make bench \
+  BENCH_PATTERN='^TestVLLM(Large|Vocabulary)'
+```
+
+For Go-only allocation and CPU profiling of the SmolLM2 executor:
+
+```sh
+SMOLLM2_DIR="$HOME/models/SmolLM2-135M" GOMAXPROCS=1 taskset -c 19 \
+  go test -run '^$' -bench '^BenchmarkExecutor$' -benchmem ./internal/exec/smollm2
+```

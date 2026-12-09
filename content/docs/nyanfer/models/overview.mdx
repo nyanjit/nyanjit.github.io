@@ -1,0 +1,52 @@
+---
+title: Supported models
+description: The four model families Nyanfer runs, the files each needs, how the CLI picks an executor and the limits that apply.
+---
+
+Nyanfer has one executor per model architecture. Each executor is written for a specific checkpoint and verifies the `config.json` dimensions before it allocates anything, so unsupported variants fail early with an `unsupported ...` error.
+
+## Summary
+
+| Model | `model_type` | Input | Tokenizer | Format | CPU | CUDA |
+|---|---|---|---|---|---|---|
+| [SmolLM2-135M](./smollm2.mdx) | `llama` | `-prompt` IDs | none (IDs only) | BF16, one `model.safetensors` | yes | no |
+| [Gemma 4 E4B IT](./gemma-4.mdx) | `gemma4` | `-text` or `-prompt` | `tokenizer.json` | BF16 safetensors, single or indexed | yes | no |
+| [Nemotron Nano 9B v2](./nemotron.mdx) | `nemotron_h` | `-text` or `-prompt` | `tokenizer.json` | BF16 safetensors, single or indexed | yes | yes |
+| [Qwen4-35B-A3B NVFP4](./qwen4.mdx) | `qwen4_moe` | `-text` or `-prompt` | `tiktoken.model` | NVFP4 safetensors, indexed | yes | yes |
+
+## How the executor is chosen
+
+The CLI reads `model_type` from `config.json` in the directory you pass with `-model` (or `NYANFER_MODEL`). The directory name is irrelevant. A `model_type` not in the table gives `unsupported model_type`.
+
+Because SmolLM2 uses the Llama architecture, its executor checks the exact SmolLM2-135M configuration afterwards. Other Llama checkpoints are rejected.
+
+## Where weights go
+
+Nyanfer reads a checkpoint in place. Put the files in one directory, as the publisher distributes them:
+
+```text
+my-checkpoint/
+  config.json
+  model.safetensors                  (or model-0000N-of-0000M.safetensors shards)
+  model.safetensors.index.json       (when sharded)
+  tokenizer.json                     (Gemma 4, Nemotron)
+  tiktoken.model                     (Qwen4)
+```
+
+The executors memory-map the weights where they can. Loading never modifies the checkpoint.
+
+## Limits
+
+| Model | Context |
+|---|---|
+| SmolLM2 | Prompt plus generated tokens fed back must fit in 8,192 positions. |
+| Gemma 4, Nemotron | At most 131,072 positions per request. |
+| Qwen4 | At most 2,048 positions per request. |
+
+## Output and generation
+
+All models decode greedily: each step picks the token with the highest logit. There is no temperature, top-k or other sampling. `-generate` sets the maximum number of new tokens, six for SmolLM2 and sixteen otherwise. Text mode stops early at the model's end tokens. [Quick start](../quick-start.mdx) shows the output forms, and the [CLI reference](../reference/cli.mdx) lists the flags.
+
+## Platforms
+
+Gemma 4, Nemotron and Qwen4 run on Linux and macOS. On other systems the command reports that the model requires Linux or macOS. CUDA needs Linux on ARM64 or x86-64. See [CUDA and ROCm](../guides/cuda-and-rocm.mdx).

@@ -1,0 +1,172 @@
+---
+title: Typed storage
+description: Store tensors as FP16, BF16, FP8, FP4, MXFP4 or NVFP4, bind scales on each call and keep arithmetic in FP32.
+---
+
+NyanCL separates how a tensor is **stored** from how it is **computed**. You choose a storage format for each input, weight and output. A kernel or program decodes the values to FP32 when it loads them and does its arithmetic in FP32. Packed storage cuts the bytes you move and keep resident, which matters most for weights on a GPU.
+
+## Formats
+
+Every format has a name that you put in `cl.Tensor.Format`.
+
+| Format | Element | Scales |
+|---|---|---|
+| `float`, `half`, `bfloat16` | FP32, FP16, BF16 | None |
+| `fp8_e4m3fn`, `fp8_e5m2`, `fp4_e2m1` | E4M3FN, E5M2, E2M1 | None |
+| `scaled_fp8_e4m3fn`, `scaled_fp8_e5m2` | E4M3FN, E5M2 | One FP32 `GlobalScale` |
+| `mxfp8`, `mxfp8_e5m2`, `mxfp4` | E4M3FN, E5M2, E2M1 | E8M0 byte per 32 elements |
+| `nvfp4` | E2M1 | E4M3FN byte per 16 elements, plus an FP32 `GlobalScale` |
+
+Each decoded element is multiplied by its applicable scales. Scales must be positive and finite.
+
+## Tensor layout
+
+A `cl.Tensor` has one or two dimensions in `Shape` and an exact-length, row-major `Data` slice:
+
+- Multi-byte elements are little-endian.
+- FP4 packs two values per byte, with the first value in the low nibble. Packing runs across row boundaries, so a row can end mid-byte. An unused high nibble at the end of a tensor survives stores.
+- For a block format, `Axis` is the zero-based axis along which blocks run. `Scales` holds one byte per block in row-major order. Its shape is `Shape` with that axis divided by the block size, rounded up.
+- A short final block takes a single scale.
+
+For example, an NVFP4 matrix of shape `[3, 35]` with axis 1 has 53 data bytes (105 values, rounded up to bytes) and 9 scale bytes (three blocks per row, three rows).
+
+NVFP4 uses E4M3FN scales for groups of 16 plus a positive, finite FP32 `GlobalScale`. The MX formats use E8M0 scales for groups of 32 and no global scale. For `scaled_fp8_e4m3fn` and `scaled_fp8_e5m2`, pass nil `Scales`, axis zero and a positive finite `GlobalScale`.
+
+## Mixed-precision kernels
+
+This FP32-accumulating matrix product reads FP16 and BF16 matrices and writes FP16:
+
+```c title="testdata/mixed.cl"
+(__kernel {
+    auto m = __col(__program_id(0) * BM + __range(0, BM));
+    auto n = __row(__program_id(1) * BN + __range(0, BN));
+    auto acc = __zeros(float, BM, BN);
+    for (size_t p = 0; p < K; p += BK) {
+        auto k = p + __range(0, BK);
+        auto a = __load(A, __at(m, __row(k)),
+                        .mask = (m < M) & (__row(k) < K));
+        auto b = __load(B, __at(__col(k), n),
+                        .mask = (__col(k) < K) & (n < N));
+        acc = __dot(a, b, acc);
+    }
+    __store(C, __at(m, n), __cast(half, acc), .mask = (m < M) & (n < N));
+})
+```
+
+Run it from the command line with `-tensors`, using the launch file `testdata/mixed.json` from the checkout:
+
+```sh
+$ go run ./cmd/nyancl -tensors testdata/mixed.cl < testdata/mixed.json
+```
+
+The launch file holds `grid`, `constants` and `buffers`. Each buffer is a tensor with the Go field names `Format`, `Shape` and `Data`, and `Data` is base64:
+
+```json
+"A": { "Format": "half", "Shape": [1, 3], "Data": "ADwAQABC" }
+```
+
+The output field `C.Data` is `gE0ATw==`, which is the half-precision row `[22, 28]`. The same kernel accepts other input formats on later calls.
+
+In Go, pass the tensors in `Command.Tensors`, with the same grid and constants rules as `Rows`.
+
+### Conversions inside a kernel
+
+| Call | Purpose |
+|---|---|
+| `__cast(type, x)` | Convert numerically, for example to `half` before storing. Rounds to nearest, ties to even. |
+| `__bitcast(type, x)` | Reinterpret equal-width, unscaled bits. |
+| `__dequantize(x)` | Read the logical FP32 value of a packed element. |
+| `__scaled_view(data, format, scales, ...)` | Combine separate read-only data and scale bindings into one view. |
+| `__quantize(x, format, ...)` | Produce packed values and block scales from finite FP32 inputs. |
+
+Overflow behaves as follows. FP16 and BF16 overflow to infinity. Finite overflow saturates for FP8 and FP4. E4M3FN has no infinities, and E2M1 has neither infinities nor NaNs, so both convert such values to the signed maximum magnitude.
+
+To read data and scales that live in separate buffers, build a view in the kernel. Bind the data as `fp4_e2m1` and the scales as `fp8_e4m3fn` (or `fp8_e8m0` for the MX formats):
+
+```c
+auto v = __scaled_view(P, .format = NVFP4, .scales = S, .axis = 1, .global_scale = 1.0f);
+```
+
+To write block-scaled output, use `__quantize` and bind the destination with the matching format. This kernel quantizes FP32 values to NVFP4:
+
+```c
+(__kernel {
+    auto i = __program_id(0) * 32 + __range(0, 32);
+    auto x = __load(X, i, .mask = i < N);
+    auto q = __quantize(x, .format = NVFP4, .axis = 0,
+                        .global_scale = 1.0f, .rounding = NEAREST_EVEN);
+    __store(Y, i, q, i < N);
+})
+```
+
+Quantization supports `NVFP4`, `MXFP4`, `MXFP8` and `MXFP8_E5M2` and requires finite inputs. Allocate both the data and the scale slices of the destination. Every store must cover each affected block completely, including a short final block, because a partial write would change the value of untouched neighbours. A failed launch leaves both unchanged.
+
+<Callout type="warn" title="CPU only">
+Explicit block quantization with `__quantize` runs on the CPU. CUDA and ROCm sessions reject it.
+</Callout>
+
+## Typed storage in tensor programs
+
+A [tensor program](./tensor-programs.mdx) selects storage at its boundary with `InputAs`, `ParameterAs` and `PublishAs`. This projection takes FP16 activations, uses BF16 weights and publishes FP16 results:
+
+```go
+var g p.Graph
+g.BoundRows(64)
+g.InputAs("x", "half", p.Rows, 2)
+g.ParameterAs("w", "bfloat16", []byte{0, 0x40, 0x80, 0x3f}, 2, 1)
+g.Contract("y", "x", "w", p.Rows, 2, 1)
+g.PublishAs("y", "half")
+plan, err := session.PrepareProgram(ctx, g)
+```
+
+The weights are the BF16 values `2.0` and `1.0`. Bind each tensor in the declared format, with exactly the active elements and no scale metadata. With rows `[1, 1]` and `[2, 0]` as half-precision bytes, the result bytes decode to `3` and `4`:
+
+```go
+err = plan.Run(ctx, map[string]cl.Tensor{
+    "x": {Format: "half", Shape: []int{2, 2}, Data: []byte{0, 0x3c, 0, 0x3c, 0, 0x40, 0, 0}},
+    "y": {Format: "half", Shape: []int{2, 1}, Data: make([]byte, 4)},
+})
+```
+
+The supported names for `InputAs`, `ParameterAs` and `PublishAs` are `float`, `half`, `bfloat16`, `fp8_e4m3fn`, `fp8_e5m2`, `fp8_e8m0` and `fp4_e2m1`. Index tensors always use `float`. When a stage reads a value that was published in a packed format, it still sees FP32.
+
+### Scaled inputs that change on each call
+
+Use `InputScaled` for a scaled tensor whose contents, including scales, change between calls. The format and the block axis are part of the program, and each run supplies `Data`, `Shape`, `Scales`, `Axis` and `GlobalScale`.
+
+This program sums each row of an NVFP4 matrix:
+
+```go
+var g p.Graph
+g.BoundRows(64)
+g.InputScaled("x", "nvfp4", 1, p.Rows, 4)
+g.Sum("total", p.Shape{p.Rows}, 4, p.Get("x", p.Axis(0), p.Fold()))
+g.Publish("total")
+```
+
+Two rows of `[1, 1, 1, 1]` and `[2, 2, 2, 2]` need four data bytes (`0x22 0x22 0x44 0x44`, since E2M1 nibble 2 is 1.0 and nibble 4 is 2.0) and two scale bytes, one per row (`0x38` is E4M3FN 1.0):
+
+```go
+err = plan.Run(ctx, map[string]cl.Tensor{
+    "x": {Format: "nvfp4", Shape: []int{2, 4}, Axis: 1,
+        Data: []byte{0x22, 0x22, 0x44, 0x44}, Scales: []byte{0x38, 0x38}, GlobalScale: 1},
+    "total": {Format: "float", Shape: []int{2}, Data: make([]byte, 8)},
+})
+```
+
+The totals are `4` and `8`. The scale arrays restart on each row because the axis is 1.
+
+For fixed scaled weights, use `ParameterScaled(name, format, data, scales, axis, globalScale, dims...)`. The builder snapshots both arrays.
+
+Writable outputs must not overlap the data or scale bytes of any input.
+
+### CPU and GPU behaviour
+
+- A CPU plan widens inputs on each call and parameters once at preparation.
+- A GPU plan uploads packed inputs and keeps packed parameters resident. Loads decode to FP32 on the device.
+- On a GPU, packing of results is fused into the final map, ordered sum or matrix product where possible. Results that another stage reads, and scans, are packed separately.
+- Arithmetic and persistent state stay in FP32 everywhere.
+
+## Native GPU matrix products
+
+By default `__dot` is an ordered FP32 multiply and add on every backend. On CUDA and ROCm you can opt in to the hardware matrix instructions, which can change the rounding and accumulation order. See [Native matrix instructions](./cuda.mdx#native-matrix-instructions) on the CUDA page and [ROCm](./rocm.mdx).

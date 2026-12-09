@@ -1,0 +1,134 @@
+---
+title: Safety and trust model
+description: What NyanJIT validates, what it leaves to you, and the contracts you keep when generating and calling native code.
+---
+
+Building or calling native code with NyanJIT is equivalent to using Go's `unsafe` package. It is not a sandbox for untrusted programs.
+
+IR validation checks graph structure, operand types, widths and resource limits. It cannot prove memory addresses, native code bytes, callee contracts or loop termination. A `TierBaseline` Stream validates raw segments that way only with `Func.CheckSegments`.
+
+<Callout type="warn" title="Treat IR and specs as trusted input">
+  Keep `compile.TargetSpec`, `compile.Func`, symbol bindings and `CallEffect` contracts under host control, never end-user input. If you compile IR derived from user input, bound its size and apply your own work limits (see [Embedding checklist](#embedding-checklist)).
+</Callout>
+
+## Trusted escape hatches
+
+These APIs trust the caller:
+
+- `Load*` and `Store*` on computed addresses.
+- `Data.Addr`, `Base` and `Rebase`.
+- Raw `execution.NewCode` and `Map`, relocation bindings, `EntryAddress`, `Func`, and `goregister.RuntimeEntry`.
+- The storage a `SealedProgram` lends out (`Instructions`, `Variables`, `Control` and the slices they reach). Compilers trust the validation done at sealing, so an edit, even an ordinary assignment to `Instructions()[i]`, can compile into code that reads arbitrary registers or memory. Use `Clone` for an editable copy.
+- `Code.Call` and `CallPair`, for every entry kind, including managed and aggregate entries.
+- Raw IR and native-width scalar parameters, and raw byte mapping.
+- Faulting accesses (`OnFault`). The signal handler that resumes the function, and the range table it reads, are yours; see [Faulting accesses](../advanced/faulting-accesses.mdx).
+
+Incorrect addresses, stack metadata or `CallEffect` clobber sets can corrupt memory or runtime state. Registered frames have no pointer stack maps. Go addresses passed to generated code must refer to live, heap-resident objects.
+
+## Passing Go memory to generated code
+
+Use `code.Call(execution.Words(&value)...)`. `Words` moves pointer targets to the non-moving heap and retains roots through callbacks and stack growth, while `Call` keeps the original words frame alive until it returns. Do not copy the words and discard the original result. Hand-built `uintptr` addresses remain your responsibility.
+
+Direct raw pointer conversions benefit from `//go:uintptrescapes`. Go does not propagate that directive through interface method signatures, so use `Words` for pointer arguments.
+
+- Aggregate entry types are checked exactly by `Code.Func`.
+- `Call` and `CallPair` do not check logical Go types. Matching the compiled parameter types, layouts and pointer lifetimes is the caller's contract.
+- `Words` rejects unsupported Go memory shapes and nil aggregate pointers, but cannot compare them with a compiled signature.
+- A pointer-typed `Func` rejects nil in a Go wrapper with `execution.ErrArgumentType`. Nil slice values remain valid empty inputs.
+- Pass logical aggregate values with `code.Call(execution.Words(value, &output, slice)...)`.
+- Type metadata is process-local. JSON is not an aggregate-program serialization format.
+- Relocation symbol bindings must be nonzero. Use a literal `OpConst` for numeric zero.
+
+See [Calling generated code from Go](../calling-from-go.mdx) and [Go pointers](../advanced/go-pointers.mdx).
+
+## Data views and atomics
+
+`Data` views check host Go layouts and constant paths and indexes. Dynamic `Index(i, outOfBounds)` and `IndexedAddress` emit the unsigned bounds branch themselves and return only in the in-bounds block. Indexed Data views expire at calls, system calls and atomics, so take a fresh `Index` after a callback.
+
+Atomic operations require a naturally aligned address. A misaligned one is invalid and may raise `SIGBUS` (arm64, riscv64, ppc64le, loong64) or be non-atomic (x86 split locks, which are fatal under Linux `split_lock_detect=fatal`, and 386 64-bit atomics).
+
+Front ends that let end-user input choose atomic addresses must derive them from aligned views or mask them. For example, `Data.Index` over `[]uint64` is safe because Go heap objects of 8 bytes or more are 8-aligned. On 386, Go struct fields of type `uint64` are only 4-aligned, the same rule as for `sync/atomic` there.
+
+## Embedding checklist
+
+If you embed NyanJIT in a host that compiles IR from untrusted or user-influenced sources:
+
+- **Canonicalize NaNs.** Embedders using NaN boxing must canonicalize NaNs, because floating point operations do not promise canonical NaN payloads.
+- **Bound execution.** Hosts must emit their own iteration and work limits. A Go context cancellation or timeout cannot interrupt a running JIT loop.
+- **Bound compile cost.** Compile time and memory grow with program size, roughly a kilobyte per lowered instruction. Bound the IR accepted from end users.
+- **Know expensive operations.** Some operations lower to many instructions. Without a native carryless multiply (x86 `pclmulqdq`, arm64 `pmull`), each `CarrylessMul` becomes about 500 scalar instructions, and vector lowering returns `ErrBackendLimit` once its scalar program exceeds 64 instructions per IR instruction plus 131,072. Builder math functions such as `FSin` expand to a few hundred instructions when they are built.
+- **Do not replace borrowed arrays.** Callbacks must not invalidate borrowed arrays by replacing or growing slices.
+- **Predicate budget.** Predicates have a program-wide budget of 16,384 expanded nodes, checked before lowering shared graphs (see [Predicates](./ir/predicates.mdx#size-limit)).
+- **Bound recursion.** A host that compiles recursive programs from untrusted input must bound their recursion depth in the IR, for example with a depth parameter or counter checked before each recursive `CallGo`. See [Stack budgets](#stack-budgets-and-contexts).
+
+## Stack areas
+
+Stack areas (`StackData`, `OpStackAddress`) are zeroed at every entry, so generated code never reads what earlier frames left on the stack, including return addresses and other callers' data. They count toward the frame budgets below, `StackPolicy.BytesAvailable` and the 4,096 spill words, or toward `Report.WorkspaceBytes` with `abi.StackNoUse`.
+
+Their contents must be pointer-free: no write barrier or pointer map covers them. `OpStorePointer` with an area's address, or a value derived from one, as its address or value is an invalid function (`ErrInvalidFunction`) in every context.
+
+In a `ContextGoManaged` function a call can move the goroutine stack. The areas' contents move with the frame, but an address the frame kept in a register, a spill, a Var or memory across the call still points into the old stack. Such a function therefore lowers only when no value derived from an area's address is live across a call. It computes the address again after each call, as `StackData` views do for every access other than an `Index` result. No `ContextGoManaged` function may return such a value (`ErrUnsupported`).
+
+The full rules, including provenance tracking and the copy a C callee receives, are in [Memory: stack areas](./ir/memory.mdx#stack-areas). In the other contexts an area's address may be passed to a C callee that does not keep it, or returned. After the function returns it is a dangling number, the host's responsibility like any other integer. Raw `OpStackAddress` is a trusted API, as computed-address loads are. `StackData` views add the bounds-checked `Index` and the hardened clamp.
+
+## Stack budgets and contexts
+
+Callable templates enforce actual stack use at `Bind`.
+
+- Goroutine-stack entries without a stack check (`ContextNative`) are limited to 640 bytes (240 on 386), including outgoing call space, regardless of `StackPolicy.BytesAvailable`. Larger frames return `ErrBackendLimit`.
+- A `ContextNative` function with `OpStorePointer` is limited to 464 bytes on arm64 and 576 on amd64, checked by `Lower` and `Emitter`.
+- `ContextGoManaged` functions check their own frames in their split prologue. The runtime grows the goroutine stack for them. By induction every frame is either checked or runs within Go's 800-byte nosplit allowance below a checked one. Exhausting the stack is the runtime's "goroutine stack exceeds" fatal error, which stops the whole process.
+- Foreign entries use a thread stack, whose guard page an overflowing frame must not skip. Every frame above 4096 bytes, at both tiers and in every context, probes the stack as it opens, down to its bottom, before the stack pointer moves once. A thread stack's guard is at least one 4 KiB page, so an overflow faults in the guard instead of writing below it. `Bind` accepts foreign frames up to 1 MiB, the frame bound of every target. `ContextExternal` functions, which are never bound, get the same probes.
+- The probes may reach 1 MiB below the stack pointer. On a grows-down main-thread stack, older kernels (x86 before Linux 4.20) refuse to grow the stack for such accesses, which crashes the process instead of corrupting memory.
+- Raw `execution.NewCode` code may declare a foreign frame of up to 1 MiB, and code whose frame is above 4096 bytes must probe the stack itself. Raw `execution.CodeOptions.StackBytes` must declare the actual stack bound.
+- `CallC` chains between generated foreign functions have no total stack bound, so the host must bound their nesting and recursion. A chain of `TailCallC` calls uses one frame, so code that recurses only through tail calls needs no such bound.
+- `Lower`, listings and raw byte emission may describe larger bodies. Placing such bytes on an execution stack is an unsafe caller responsibility.
+
+A Go-managed C entry may be entered only through NyanJIT's trampolines (`Code.Call` and `CallPair`), never from C code or through a raw entry address. The split prologue's slow path, which runs before the prologue saves anything, clobbers every register but the stack pointer, frame pointer, link register and g, the C callee-saved ones included. The `Code.Call` trampolines preserve nothing across the call and provide g and the spill area. The package-level `execution.Call` helpers panic for a bound Go-managed entry with a split prologue. Its `Report` therefore lists, besides what the body writes, every register a Go call may clobber, as a `ContextGoManaged` function's report always does.
+
+## Hardening
+
+`compile.Func.Harden` is an opt-in mode for constant blinding, randomized entry placement and bounds-edge speculation protection.
+
+- Blinding and mapping placement support all six targets.
+- Hardened control-flow programs support amd64, 386, arm64 and ppc64le. They return `ErrUnsupported` on riscv64 and loong64, which define no speculation barrier.
+- Both tiers give these guarantees and accept the same hardened programs, although their code differs.
+
+See [Hardening](../compiler/hardening.mdx) for the target contracts, costs and limits.
+
+## Callable Go targets
+
+Callable `CallGo` targets must be fixed, closure-free, splittable Go function entries, supplied as constants or symbol bindings. They are ordinary Go functions, or the exact entries of bound Go-ABI `ContextGoManaged` `Code`s (`EntryAddress`, or `BindGroup` members), whose split prologues make them splittable, called with their own signature.
+
+Target proof recognizes constants, symbols, native-width casts, `Select`, and scalar Vars (including mutable and captured Vars) whose initializer and every assignment have fixed targets. Every candidate is checked at `Bind`, including candidates on unreachable paths or assigned after the call. Targets derived from parameters, loads, arithmetic or label parameters remain invalid.
+
+Dynamic targets, interior PCs and other generated entries (C-ABI Go-managed, `ContextNative`, foreign, raw `NewCode` mappings) are rejected, so every generated frame on the goroutine stack checks the stack or runs within the nosplit allowance below one that did. Known runtime, reflection and execution trampolines are rejected, and so are the callback trampolines of libraries that supply their own cgo hooks, such as purego.
+
+Entry metadata cannot prove arbitrary host functions are splittable. The host must never supply NOSPLIT forwarders that enter generated code. Use an ordinary Go callback to return to the checked `Code` API when reentry is needed.
+
+Raw byte emission, `EntryAddress` and the package-level `execution.Call`, `CallWithArity` and `CallPairWithArity` are trusted paths that bypass stack, managed-entry, aggregate-type and lifetime checks.
+
+## Go runtime contract
+
+Managed `Bind` permanently retains code and metadata even after `Close`.
+
+- **Registration is permanent.** The Go runtime cannot unregister a module, so each Go-managed `Bind` or `BindGroup` (each bound program or group) keeps its registration for the life of the process, and `Close` does not return it.
+- **Registration is capped.** `goregister.MaxRegisteredFunctions` is 4,096 per process, and a `BindGroup` takes one. Exhaustion returns `ErrRegistrationLimit`, and `RegisteredFunctions` reports the count. A host that binds Go-managed code repeatedly runs out after 4,096 bindings. Bind once and reuse, or group functions with `BindGroup`.
+- **Registration and plugins.** Registration must not run concurrently with cgo `plugin.Open`: the Go runtime's plugin loader and the JIT registrar do not share a lock. Serialize those operations in the application.
+- **Cgo hooks.** In a `CGO_ENABLED=0` build, `backend/execution` supplies the Go runtime's cgo hooks itself, so the binary is dynamically linked against `libc.so.6` and `libpthread.so.0`. A binary can hold only one provider. If it also links purego, build with `-tags=nyanjit_no_fakecgo`. See [Build tags](./platforms.mdx#build-tags).
+- **Disabling the runtime hooks.** Build with `-tags=nyanjit_no_goregister` to exclude the private Go runtime linknames entirely. Managed binding then returns `compile.ErrUnsupported`.
+
+### Preemption
+
+A `ContextGoManaged` loop without Go calls delays GC and stop-the-world operations until it ends, unless it runs in an async-safe scope (`Builder.Enter(builder.AsyncSafe)`). Then the runtime preempts it as it preempts compiled Go code, within about one scheduler tick (10 ms) for a time slice and a few microseconds for a collection.
+
+The exceptions are:
+
+- on ppc64le, the code between a vector's computation and its last use, because the runtime saves no vector register there. A marked scope keeps vectors in memory where each of its blocks begins, and its loops do not count in `CTR`, so a loop whose body is mostly vector code has few preemptible points and may run several scheduler ticks before it stops;
+- Go releases other than 1.26 and 1.27;
+- processes run with `GODEBUG=asyncpreemptoff=1`;
+- the compiler's own uninterruptible sequences inside the scope (frame entry and exit, write barriers).
+
+Code outside async-safe scopes, and every function of the other contexts, is never preempted asynchronously. Do not run unbounded loops there in-process.
+
+See [Go calls from generated code](../builder/calling-go.mdx) for how managed functions are built.

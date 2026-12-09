@@ -1,0 +1,104 @@
+---
+title: Real-world code
+description: Which large C programs compile with NyanCC, the command line that works, the known blockers, and how to work around the common ones.
+---
+
+NyanCC has been run over SQLite, PostgreSQL and four image and compression libraries to find the gaps between its C23 and the dialect of C that real programs are written in. PostgreSQL is built, linked, started and tested with every object compiled by NyanCC. This page gives the results, the settings that make real code compile, and what is still missing.
+
+## What compiled
+
+Every file was compiled to an object with `nyancc -c` (`-target arm64` and `-target amd64`), against glibc's headers.
+
+| Code | arm64 | amd64 |
+|---|---|---|
+| SQLite 3.54.1 amalgamation, default configuration (unix VFS, threads, WAL, extensions) | compiles | compiles |
+| SQLite, reduced configuration (`SQLITE_OS_OTHER=1 SQLITE_THREADSAFE=0 SQLITE_OMIT_LOAD_EXTENSION SQLITE_OMIT_WAL SQLITE_OMIT_AUTOINIT`) with only the bundled headers (`-std=c23`) | compiles | compiles |
+| PostgreSQL 17.12 backend, `src/common` and `src/port` (845 files: no OpenSSL, GSSAPI, LLVM JIT, libpq, Windows or SIMD variants) | 844 of 845 | 844 of 845 |
+| PostgreSQL 17.12, the whole tree (backend, libpq, `src/bin`, PL, encoding modules, `contrib`: 1,260 objects) | builds, links, installs | builds, links, installs (checked on x86-64 hardware) |
+| zlib | 13 of 14 | 13 of 14 |
+| libpng | 14 of 14 | 14 of 14 |
+| libjpeg | 42 of 42 | 42 of 42 |
+| lcms2 | 21 of 21 | 21 of 21 |
+
+The zlib, libpng, libjpeg and lcms2 copies are the ones bundled in Wine; the one zlib file that fails needs a header that copy lacks. The PostgreSQL generated parsers (`gram.c`, `scan.c`), `fmgrtab.c`, `ExecInterpExpr` and the largest functions all compile, each file in 0.1 to 0.5 s; SQLite's amalgamation takes about 1.5 s. The amd64 objects were compiled against the arm64 machine's glibc `bits/` headers, so record layouts that come from glibc can differ slightly from a real amd64 build.
+
+The one file of the 845 that fails on each target is `pg_get_line.c`, for a `setjmp` in a condition (see [Known blockers](#known-blockers)).
+
+### PostgreSQL built and run
+
+Every object is compiled by NyanCC and the executables and shared objects are linked by gcc as a linker only. The programs then run:
+
+| Step | Result (arm64, and amd64 on x86-64 hardware) |
+|---|---|
+| `postgres --version`, `initdb`, server start, `psql` | work; a session with a primary key, an index, 100,000 rows, window functions, a recursive CTE, `jsonb`, PL/pgSQL exception blocks, `to_char`, regular expressions and `md5` gives correct results, identical on both targets |
+| `make check` (`pg_regress`, 229 tests) | all pass |
+| `make check` in `src/test/isolation` (128 tests) | all pass |
+| `pgbench -i -s 2`, 8 clients for 10 s | no failed transaction |
+| `pg_ctl stop -m immediate`, restart | crash recovery runs and the data is intact |
+
+On arm64 the `contrib` suites (41) and `src/test/modules` (30) pass as well. Not run: the TAP tests, replication, `pg_upgrade`.
+
+Two configurations build and pass. The first is PostgreSQL's own fallback, `configure --disable-spinlocks --disable-atomics`: spinlocks are semaphores and atomics take a lock, which is correct but slower than a native build. The second is the native one, compiled with `-fgnuc-version=12.3` so that PostgreSQL's `#if defined(__GNUC__)` paths use `__atomic_*` and `__sync_*`, and with its computed-goto interpreter loop enabled. On arm64 it needs no edit of PostgreSQL's sources: the `isb` spin delay in `s_lock.h` compiles as a [spin hint](./extensions.mdx#inline-assembly). On amd64 the lock-prefixed inline assembly of `arch-x86.h` and `tas()` is refused, so the build replaces those two headers by small shims that use the `__atomic` and `__sync` built-ins (`generic-gcc.h`) and keeps `rep; nop` for the spin delay. Configure cache values turn off what NyanCC lacks: `pgac_cv__128bit_int=no` (`__int128` arithmetic) and `USE_SLICING_BY_8_CRC32C=1` (portable CRC-32C, no CPU-specific intrinsics).
+
+## The command line
+
+```sh
+nyancc -c -target arm64 -std=gnu23 -D_GNU_SOURCE \
+       -idirafter /usr/include/aarch64-linux-gnu -idirafter /usr/include \
+       -I<generated> -I<src/include> -o x.o x.c
+```
+
+- **`-std=gnu23`.** Linux's uapi headers and many programs use the GNU extensions listed in [Extensions](./extensions.mdx#gnu-extensions). Strict `-std=c23` fails in `<linux/stddef.h>`.
+- **glibc's headers.** NyanCC bundles the standard C headers and the POSIX names that real programs use, but no `<unistd.h>`, `<sys/*.h>`, `<fcntl.h>`, `<pthread.h>` or `<dirent.h>`. Those come from glibc. Pass the system directory and the multiarch directory of the target. Two orders work:
+  - `-idirafter` searches NyanCC's headers first and glibc's for the rest.
+  - `-isystem /usr/include -isystem /usr/include/aarch64-linux-gnu` makes glibc's headers win where both exist.
+
+  The multiarch directory is architecture specific (`x86_64-linux-gnu` on amd64). Do not use another architecture's. See [Headers and libc](../guides/headers-and-libc.mdx).
+- **`_GNU_SOURCE`** only if the program needs the GNU names (`strchrnul`, `strerror_r` in its GNU form, `strtod_l`). `-std=gnu23` by itself behaves like glibc's default feature level. Programs that define `_XOPEN_SOURCE 600` themselves, such as SQLite, see the names that level implies.
+- **No scratch headers.** An empty `stdc-predef.h`, a shim `<unistd.h>` or edits to configure output are not needed.
+
+### Running versus compiling
+
+`nyancc file.c` runs the program in the process (JIT). In that mode only the C library functions that the bundled headers declare, plus a short list of POSIX calls (`write`, `read`, `close`, `_exit`, `getpid`, `sleep`, `pause`, ...), resolve against the C library. A program that calls anything else from glibc, such as `stat`, fails with `undefined function "stat"`. Build such programs with `-o`, which links with the system compiler driver:
+
+```sh
+nyancc -std=gnu23 -idirafter /usr/include/aarch64-linux-gnu -idirafter /usr/include -o prog prog.c
+```
+
+See [Objects and executables](../guides/objects-and-executables.mdx).
+
+## Known blockers
+
+| Blocker | Files affected | Workaround |
+|---|---|---|
+| `setjmp` in a condition such as `if (p && sigsetjmp(env, 1) != 0)` | `pg_get_line.c` | Rewrite as `if (p) { if (sigsetjmp(env, 1) != 0) ... }`. See [where `setjmp` may appear](./setjmp-and-contexts.mdx#where-setjmp-may-appear). |
+| `__int128` arithmetic (PostgreSQL's `PG_INT128_TYPE`) | PostgreSQL configuration option | Turn the option off in the program's configuration (`pgac_cv__128bit_int=no`). |
+| CPU-specific intrinsics beyond the [supported subset](./simd.mdx): AVX-512 popcount, `<cpuid.h>`, ARM CRC | PostgreSQL configure probes | The probes fail and PostgreSQL falls back to portable code. SSE2, NEON and the SSE4.2 CRC32C and POPCNT intrinsics are provided. |
+| Inline assembly with operands or clobbers, such as x86 `lock; cmpxchgl` and `xchgb` (PostgreSQL's `arch-x86.h` and `tas()`) | the atomics and spinlock headers on amd64 | Use the generic gcc path that builds on `__atomic_*` and `__sync_*`, as the amd64 PostgreSQL build does. Empty barriers and single spin-wait hints are accepted; see [inline assembly](./extensions.mdx#inline-assembly). |
+| Code that gates its atomics and spinlocks on `__GNUC__` | all files that include `s_lock.h` and `atomics.h`, when native spinlocks are on | NyanCC does not define `__GNUC__` by default. Pass `-fgnuc-version=12.3` ([details](./extensions.mdx#claiming-a-gcc-version)), or configure the program for its fallback without native spinlocks (PostgreSQL: `--disable-spinlocks --disable-atomics`). |
+| `__attribute__((constructor, destructor, ifunc, naked, weakref, tls_model))` and alternate calling conventions (`ms_abi`, `regparm`) | code that uses them | Not implemented; each is an error. `aligned`, `packed`, `weak`, `alias`, `section`, `mode` and `transparent_union` are implemented. See [GNU attributes](./extensions.mdx#gnu-attributes). |
+
+Other GNU features that NyanCC does not provide: `__int128` arithmetic, `__builtin_FILE` and friends, `__builtin_bit_cast`, `__builtin_clzg` and the other type-generic bit built-ins, 16-byte `__atomic_*`, memory orders weaker than sequentially consistent, and general inline assembly. The full list is under [Built-ins](./extensions.mdx#built-ins).
+
+### Signal handlers
+
+PostgreSQL installs every handler through `pqsignal`, so NyanCC cannot see them as handlers at compile time. At run time the [signal-safety guard](./signal-safety.mdx#what-stops-the-program-at-run-time) stops the program when a handler calls a function it cannot classify, such as `SetLatch` in another translation unit. Name the functions that you know are async-signal-safe with `-fasync-signal-safe=NAME,...` or `-fasync-signal-safe-list=FILE`. Because each unit is compiled alone, every unit that does not mention a listed name prints the warning `async-signal-safe-unmatched`; silence it with `-Wno-async-signal-safe-unmatched`.
+
+### Other friction
+
+- A quoted include that leaves the directory of the main source, such as `#include "../../Unicode/big5_to_utf8.map"` in PostgreSQL's encoding modules, is rejected: the path must stay inside the include root of the file that names it. There is no option to widen the root of the main source; compile a one-line wrapper file in a directory that makes the path legal.
+- Not yet done in the bundled headers: `timer_create` (it needs `struct sigevent`) and the XSI `int strerror_r` (declare `__xpg_strerror_r` yourself).
+
+## Tips for porting a program
+
+1. Start with `-fsyntax-only`; the first diagnostic of each file names the missing feature.
+2. If a configure script probes for `__builtin_*` and `__atomic_*` support, it will now find them. The built-ins and `__has_builtin` exist in the GNU modes; in the strict modes they are unknown identifiers.
+3. `-Werror=function-pointer-to-void` finds implicit function-pointer to `void *` conversions, which strict C23 rejects and `-std=gnu23` accepts with a warning.
+4. Use `-w` or `-Wno-<name>` for the warning names NyanCC has (see the [CLI reference](../reference/cli.mdx)). Other `-W` options are accepted and ignored, so existing build flags can stay.
+5. A program that uses `longjmp` over code with `[[gnu::cleanup]]` objects needs [`-funwind-longjmp`](./cleanup-and-unwinding.mdx#running-clean-ups-on-longjmp); without it the program stops with a message instead of skipping the clean-ups.
+
+## Frame sizes
+
+Across about 22,000 functions (PostgreSQL, SQLite and the four libraries), the median stack frame is 32 to 80 bytes and the 99th percentile is between 0.5 and 1.4 KiB. About one function in a hundred has a frame over 1 KiB. Frames come from spill slots, not arrays: `sqlite3VdbeExec` needs about 2.3 KiB.
+
+Large local arrays never inflate a frame: when a function's locals exceed 2,048 bytes, NyanCC moves them into separately probed storage, so a `char path[MAXPGPATH * 2]` is safe. NyanJIT probes every frame over 4,096 bytes, touching the stack downward a page at a time, so a large frame cannot step over a guard page. Objects are emitted with a 1 MiB frame cap; a function over it is refused with `call frame N exceeds the M bytes StackPolicy.BytesAvailable allows`.

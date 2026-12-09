@@ -1,0 +1,124 @@
+---
+title: Go API overview
+description: A map of the NyanCL Go packages and the types you use most, with pointers to the pages that explain them.
+---
+
+This page is a map, not a full API listing. Use `go doc` on any package for the complete set of declarations. All import paths below are relative to the module `github.com/nyanjit/nyancl`. The module root has the package name `cl`, so import it with an alias:
+
+```go
+import cl "github.com/nyanjit/nyancl"
+```
+
+## Packages
+
+| Package | What it provides |
+|---|---|
+| `cl` (module root) | Sessions, commands, prepared plans, graphs, loops, tensors, buffers and events. Also the CPU backend. |
+| `program` | The builder for [tensor programs](../guides/tensor-programs.mdx): `Graph`, expressions and index helpers, `Dim` and `Rows`. |
+| `cpu` | `cpu.Device` for naming the CPU explicitly in a topology, and slice-based helpers: `SwiGLUFloat32`, `RMSNormFloat32`, `GatedDeltaStepFloat32` and `QuantizeNVFP4Vector`. |
+| `gpu/cuda`, `gpu/rocm` | The `cuda.Device` and `rocm.Device` types, plus vendor-specific resources. Real GPU support needs the `cuda` or `rocm` build tag. |
+| `distributed` | Partitioned and remote execution: `GEMV`, gRPC `Worker` registration and clients, `RunGraph` and `ProgramPlanner`. |
+| `distributed/planner` | Placement planning from endpoint profiles and links: `Request`, `Resolve`, `NewAdaptive`. |
+| `host` | `CompileHost`, which compiles a hosted C program that launches kernels. See [Inline kernels in C](../guides/inline-c.mdx). |
+| `runtime/interrupt` | `Run`, the supervisor for CUDA command-line programs. See [Cancellation and interrupts](../guides/cancellation.mdx). |
+| `nn` | Building blocks for neural networks: `PrefixAttention`, which returns a `cl.Stage`, and `NewMamba2`. |
+| `openmp` | Static work assignment helpers for CPU work groups. |
+
+## Sessions
+
+```go
+func Open(ctx context.Context, run func(context.Context, SessionFactory) error) error
+
+type SessionFactory func(topology Topology, planner Planner) (*Session, error)
+type Topology map[string]Device
+type Planner func(ctx context.Context, candidates map[string]Capabilities,
+    cmd Command, graph *program.Graph) (string, error)
+```
+
+| Call | What it does |
+|---|---|
+| `cl.Open` | Opens a supervisor scope and runs your callback in it. See [Sessions and placement](../guides/sessions-and-placement.mdx). |
+| `cl.NewSupervisor()` and `Supervisor.Open` | The same, for running several scopes in sequence. |
+| `Session.Execute(ctx, cmd)` | Runs one command synchronously. |
+| `Session.Prepare(ctx, cmd)` | Returns a reusable `*Prepared` for a command. |
+| `Session.PrepareProgram(ctx, graph)` | Returns a `*Prepared` for a `program.Graph`. |
+| `Session.On(name)` | A view of the session pinned to one endpoint. |
+| `Session.Capabilities()` | The selected endpoint's `Capabilities`. |
+| `Session.Upload`, `Transfer`, `Submit` | Session-owned buffers and queued kernels. |
+| `Session.Close()` | Drains work and releases everything. |
+
+## Commands and kernels
+
+```go
+type Command struct {
+    Kernel   Kernel
+    Count    int
+    Uint     map[string][]uint32
+    Rows     map[string][][]float32
+    Tensors  map[string]Tensor
+    Graph    *Graph
+    Stateful *StatefulGraph
+    Loop     *Loop
+}
+
+type Kernel struct {
+    Source    string
+    Grid      []int
+    Constants map[string]int
+}
+```
+
+Set one binding form per command. See [Kernels and commands](../guides/kernels-and-commands.mdx).
+
+## Tensors, views and buffers
+
+| Type | Purpose |
+|---|---|
+| `Tensor` | A one- or two-dimensional tensor with a `Format`, `Shape`, little-endian `Data` and optional `Scales`, `Axis` and `GlobalScale`. See [Typed storage](../guides/typed-storage.mdx). |
+| `View` | A `Tensor` plus an `Offset` and `Strides` in elements, for strided uploads and downloads. |
+| `Buffer` | Session-owned host storage. `Close` releases it and `Download` copies it out. |
+| `Event` | The result of a queued submission. `Wait(ctx)` returns its error. |
+
+## Prepared plans
+
+A `*Prepared` runs repeatedly after one preparation. See [Prepared plans](../guides/prepared-plans.mdx).
+
+| Method | Use |
+|---|---|
+| `Run(ctx, tensors)` | Run once with the dynamic bindings. |
+| `RunAt(ctx, row, tensors)` | Run with indexed state, updating one row. |
+| `Submit`, `SubmitAt` | Queue a run on session buffers and get an `Event`. |
+| `Reset(ctx)`, `ReadState(ctx, tensors)` | Restore or read the state of a tensor program. |
+| `BindProgram`, `BindProgramPorts`, `BindProgramLoop`, `BindProgramRows` | Cheaper entry points for repeated calls on fixed storage. |
+| `Close()` | Release the plan. |
+
+Standalone constructors for the CPU are `cl.Prepare`, `cl.PrepareGraph`, `cl.PrepareStatefulGraph`, `cl.PrepareLoop` and `cl.PrepareProgram`. `cl.CompileProgram` builds a standalone function for a stateless CPU program.
+
+## Graphs and loops
+
+| Type | Purpose |
+|---|---|
+| `Stage` | One kernel with its constants, bindings and slot names. |
+| `Graph` | Stages in dependency order, with named `Inputs` and `Outputs`. |
+| `StatefulGraph` | A `Graph` plus `Initial` state and `Updates`. |
+| `Loop`, `ScaledAdd` | A resident time-stepping loop. See [Resident loops](../guides/resident-loops.mdx). |
+
+## Devices
+
+```go
+type Device interface {
+    Execute(context.Context, Command) error
+    Prepare(context.Context, string, []int, map[string]int, map[string]Tensor) (*Prepared, error)
+    PrepareGraph(context.Context, Graph) (*Prepared, error)
+    PrepareStatefulGraph(context.Context, StatefulGraph) (*Prepared, error)
+    PrepareLoop(context.Context, Loop) (*Prepared, error)
+}
+```
+
+`cpu.Device{}`, `cuda.Device{Device: n}` and `rocm.Device{Device: n}` all implement `cl.Device`. A device used in a topology also has `Capabilities() (cl.Capabilities, error)`. A device that can prepare a tensor program implements `cl.ProgramDevice`.
+
+`cl.Capabilities` reports the `Backend` name, the `Ordinal` and the features `HostBuffers`, `ResidentPlans`, `IndexedState` and `FP64Loop`.
+
+## Errors
+
+Errors from NyanCL start with `cl:`, and the command prefixes them with `nyancl:`. Device errors, such as a missing driver or an unsupported kernel, are returned as errors and never trigger a CPU fallback.

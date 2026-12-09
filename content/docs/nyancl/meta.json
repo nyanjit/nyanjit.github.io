@@ -1,0 +1,15 @@
+{
+  "title": "NyanCL",
+  "description": "A Go tensor-kernel compiler and runtime for CPUs, CUDA and ROCm",
+  "icon": "Grid3x3",
+  "root": true,
+  "pages": [
+    "index",
+    "installation",
+    "quick-start",
+    "---Guides---",
+    "...guides",
+    "---Reference---",
+    "...reference"
+  ]
+}

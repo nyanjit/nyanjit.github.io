@@ -1,0 +1,108 @@
+---
+title: Verification
+description: Run Nyanfer's unit tests, checkpoint-based integration tests and paired comparisons against a vLLM reference.
+---
+
+Nyanfer is checked at three levels. The first needs only Go. The second needs a checkpoint. The third needs a Python reference engine as well.
+
+| Level | Command | Needs |
+|---|---|---|
+| Unit tests | `make test` | Go |
+| Integration tests | `make integration` | SmolLM2-135M checkpoint |
+| Paired reference checks | `make bench`, `make parity` | checkpoint and a vLLM environment |
+
+Run all commands from the `nyanfer` directory.
+
+## Unit tests
+
+```sh
+make test              # go test ./...
+go vet ./...
+go test -race ./...
+```
+
+Tests that depend on model weights or external tools skip themselves unless you set the matching environment variable, so these commands pass on a machine without any checkpoints.
+
+## Integration tests
+
+```sh
+make integration
+```
+
+This runs the SmolLM2 tests with `SMOLLM2_DIR` pointing at the checkpoint. The default is `$HOME/models/SmolLM2-135M`. Override it:
+
+```sh
+make integration SMOLLM2_DIR=/path/to/SmolLM2-135M
+```
+
+The tests check numerical references, the expected greedy IDs, KV cache reuse, chunk boundaries and allocation counts.
+
+## Paired reference checks
+
+The paired tests run the same workload through Nyanfer and through [vLLM](https://github.com/vllm-project/vllm) and compare the outputs, then report timings for both. The vLLM side is a reference, not a dependency of Nyanfer.
+
+<Steps>
+<Step>
+
+### Set up the reference environment
+
+```sh
+make setup-vllm
+```
+
+This uses `uv` to create a local Python 3.13 environment in `.venv` with vLLM 0.35.0 (CPU build). To use your own interpreter instead, set `VLLM_PYTHON` to a Python with vLLM 0.35.0+cpu and its matching PyTorch installed. For CUDA comparisons set `VLLM_CUDA_PYTHON` to a CUDA-enabled vLLM environment.
+
+</Step>
+<Step>
+
+### Run the comparisons
+
+```sh
+taskset -c 19 make bench
+```
+
+`make bench` runs the integration tests first, then the live comparisons against vLLM for layer 0, the tied vocabulary projection and the full SmolLM2 model. `BENCH_PATTERN` selects tests by name. The affinity is inherited by the vLLM process, so choose a performance core that is available on your machine. By default the Go side runs with `GOMAXPROCS=1` (`BENCH_GOMAXPROCS`).
+
+</Step>
+<Step>
+
+### Enforce a throughput floor
+
+```sh
+taskset -c 19 make parity
+```
+
+`make parity` is `make bench` with `REQUIRE_PARITY=1`. It fails if any full-model throughput ratio falls below 0.90, including the warm-prefix cases. Isolated kernel timings report latency ratios and are not gated.
+
+</Step>
+</Steps>
+
+`make bench` reports timings even when a target is missed. Only `make parity` turns a missed ratio into a failure.
+
+## Large models
+
+The decoder checks for Gemma 4 and Nemotron compare complete CPU text decoders:
+
+```sh
+make bench-gemma4-decode        # GEMMA4_DIR, default ~/models/gemma-4-E4B-it
+make bench-nemotron-decode      # NEMOTRON_DIR, default ~/models/NVIDIA-Nemotron-Nano-9B-v2
+```
+
+Both need the BF16 checkpoint and the SmolLM2 checkpoint, because they run through `make bench`. The reference uses vLLM for every linear projection and Hugging Face Transformers for the decoder control flow, attention and recurrent state. The timings therefore measure composed operators and exclude vLLM's serving and scheduling.
+
+Each test checks the tokenization, the exact prompt IDs, three greedy predictions, the full logits at each step, and a second prefill split into two calls. Warm prefill and per-token decode are reported separately.
+
+CUDA variants are `make bench-nemotron-engine` (against the vLLM CUDA engine), `make bench-nemotron-cuda-scan`, `make bench-qwen4-decode`, `make bench-qwen4-bf16`, `make bench-cuda` and `make bench-cuda-model`. Each requires a CUDA build of the tests (`-tags cuda`, set by the Makefile target), the original checkpoints, and variables such as `LARGE_MODELS_DIR`, `QWEN4_NVFP4_DIR` or `LARGE_QKV_DIR`. The Makefile stops with a message when a required variable is missing.
+
+For Qwen4, replay tests run the full checkpoint through the CPU or CUDA executor and check routing decisions and output tokens. Set `QWEN4_NVFP4_REPLAY` to the checkpoint directory to enable them:
+
+```sh
+QWEN4_NVFP4_REPLAY="$QWEN4_NVFP4_DIR" go test -count=1 -v ./internal/exec/qwen4 -run TestCheckpointReplay
+QWEN4_NVFP4_REPLAY="$QWEN4_NVFP4_DIR" go test -tags cuda -count=1 -v ./internal/exec/qwen4 -run TestCUDAReplay
+```
+
+## What a pass means
+
+These checks test **execution parity**, not answer quality. Greedy IDs must match, and the logits are compared step by step. They do not score whether a model's answer is good. In the cross-engine CUDA comparison Nyanfer and vLLM use different arithmetic (for example BF16 with FP32 Mamba state in vLLM against BF16 weights with FP32 accumulation in Nyanfer), so only the greedy IDs are compared across engines.
+
+Next: [Benchmarking](./benchmarking.mdx).

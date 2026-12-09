@@ -1,0 +1,96 @@
+---
+title: NyanJIT
+description: Build, compile and run native integer, floating point and SIMD code from Go, without cgo.
+---
+
+NyanJIT builds, compiles and runs native integer, floating point and SIMD code from Go. You describe a function with the `nyanjit.Builder`, or emit NyanJIT IR directly from your own front end. NyanJIT selects instructions, allocates registers, lays out and encodes the code, and gives you one of three things:
+
+- a callable function in executable memory,
+- an assembly listing, or
+- relocatable bytes you can write to a file or load elsewhere.
+
+There is no cgo, no C toolchain and no patched Go toolchain.
+
+```go
+b := nyanjit.NewBuilder()
+b.Return(b.Add(b.ParamNative(), b.ParamNative()))
+program, err := b.Finish()
+if err != nil { log.Fatal(err) }
+
+code, err := nyanjit.Compile(program, compile.TargetSpec{}, compile.Func{ABI: abi.C})
+if err != nil { log.Fatal(err) }
+defer code.Close()
+
+result, err := code.Call(20, 22) // 42
+```
+
+[Getting started](./getting-started.mdx) turns this fragment into a complete program.
+
+## What you can build with it
+
+NyanJIT is meant to be embedded. Typical uses are:
+
+- a JIT inside an interpreter, query engine, emulator or codec,
+- the native back end of another IR-to-native project (the [NyanCC](/nyancc) C compiler is built on it),
+- code generators that write position-independent bytes for another process, such as a standalone Linux executable.
+
+## Design principles
+
+- **Pure Go, explicit effects.** Generated code calls C functions, Go functions and system calls directly. Every call carries an explicit description of the registers, memory and stack it touches. Frames of Go-managed functions are registered with the Go runtime, so Go callees can grow the stack, run the garbage collector and unwind panics. See [Calling Go code](./builder/calling-go.mdx).
+- **An immutable program is the unit of work.** `Finish` validates a program once and returns an immutable `*ir.SealedProgram`. Every later step can trust it, and the same program can be compiled concurrently for different targets. See [Sealed programs](./compiler/sealed-programs.mdx).
+- **Lower once, take what you need.** `compile.Lower` selects, allocates and lays out a function once. The report, the listing and the encoded template are lazy views of that one result, and a listing describes exactly the bytes the template encodes. See [Lowering](./compiler/lowering.mdx).
+- **A shared, reentrant target.** `compile.NewTarget` resolves architecture, CPU features and vector policy once. Any number of goroutines share one `compile.Target`, and without hardening the same program and settings produce identical output. See [Targets](./compiler/targets.mdx).
+- **No SSA for the client.** Values are defined once and usable in every block their definition dominates. Values that differ by path merge through scoped `Var`s, so front ends never write phis. A front end that already has SSA can [emit raw IR](./advanced/raw-ir.mdx), whose blocks take parameters.
+- **Layered, public building blocks.** There are no `internal/` packages. The lower layers (ABIs, CPU profiles, encoders, register allocation, executable memory) form a separate module, `nyanjit/backend`, that does not depend on NyanJIT's IR. See [Using the backend module on its own](./advanced/backend-module.mdx) and [Packages](./reference/packages.mdx).
+- **One name, one home.** Each type and constant is defined in exactly one package. The root package holds the Builder, its `Data` views and a one-shot `Compile`.
+
+## Supported platforms at a glance
+
+| Architecture | Status |
+| --- | --- |
+| Linux/amd64 | Primary |
+| Linux/arm64 | Primary |
+| Linux/386 (i686 + SSE2) | Experimental backend |
+| Linux/riscv64 | Experimental backend |
+| Linux/ppc64le (POWER8+, ELFv2) | Experimental backend |
+| Linux/loong64 (LA64 v1.0, optional LSX) | Experimental backend |
+
+The experimental backends include floating point arithmetic. Big-endian Linux/ppc64 is not supported: the library builds there but reports the unsupported error. Running generated code in your own process requires Linux on the host architecture; the library builds on other operating systems, where native execution returns `execution.ErrUnsupported`. You can still produce assembly listings and external units for architectures other than the host's.
+
+The modules require Go 1.26 or newer. Go 1.26 and 1.27 are both verified on the managed-call path (see [Calling Go code](./builder/calling-go.mdx)). The full matrix is on [Platforms](./reference/platforms.mdx), and ISA levels and extensions are on [CPU profiles](./reference/cpu-profiles.mdx).
+
+## How the documentation is organized
+
+1. [Getting started](./getting-started.mdx) installs NyanJIT and runs a first program.
+2. [Examples](./examples.mdx) tours the programs shipped in the repository.
+3. The [Builder guide](./builder/overview.mdx) covers values, control flow, arithmetic, memory, calls and SIMD.
+4. [Calling generated code from Go](./calling-from-go.mdx) covers `Code.Call`, typed function values and struct, array and slice parameters.
+5. The [Compiler](./compiler/overview.mdx) section covers targets, lowering, listings, tiers and hardening.
+6. [Advanced topics](./advanced/raw-ir.mdx) and the [Reference](./reference/ir/index.mdx) cover raw IR, unwinding, the IR specification, safety, performance and the FAQ.
+
+<Cards>
+  <Card title="Getting started" href="/nyanjit/getting-started">
+    Install the module and run your first generated function.
+  </Card>
+  <Card title="Examples" href="/nyanjit/examples">
+    Runnable programs, from an adder to a SIMD SHA-256 and an ELF writer.
+  </Card>
+  <Card title="Builder guide" href="/nyanjit/builder/overview">
+    The Builder model: values, labels, variables, scopes and calls.
+  </Card>
+  <Card title="Calling generated code from Go" href="/nyanjit/calling-from-go">
+    Typed function values and aggregate parameters.
+  </Card>
+  <Card title="Compiler" href="/nyanjit/compiler/overview">
+    Targets, lowering, listings and tiers.
+  </Card>
+  <Card title="Safety and trust model" href="/nyanjit/reference/safety">
+    What generated code may assume and what you must guarantee.
+  </Card>
+  <Card title="Comparison with other projects" href="/nyanjit/reference/comparison">
+    How NyanJIT differs from other Go JIT and code generation libraries.
+  </Card>
+  <Card title="FAQ" href="/nyanjit/reference/faq">
+    Short answers to common questions.
+  </Card>
+</Cards>

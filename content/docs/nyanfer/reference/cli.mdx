@@ -1,0 +1,61 @@
+---
+title: CLI reference
+description: Every flag of the nyanfer command, which models it applies to, the output formats and the exit status.
+---
+
+```text
+nyanfer -model DIR (-text TEXT | -prompt IDS) [options]
+nyanfer -model DIR -token ID [-prefix ID]
+```
+
+The checkpoint's `config.json` selects the executor. Set `NYANFER_MODEL` to omit `-model`. The command takes no positional arguments, and flags use the single-dash Go style (`-model`, and `--model` also works).
+
+## Flags
+
+| Flag | Type | Default | Applies to | Description |
+|---|---|---|---|---|
+| `-model DIR` | path | `$NYANFER_MODEL` | all | Checkpoint directory containing `config.json`. |
+| `-text TEXT` | string | none | Gemma 4, Nemotron, Qwen4 | One user turn (Gemma 4, Qwen4) or a completion prefix (Nemotron). |
+| `-prompt IDS` | comma-separated IDs | none | all | Token IDs. Repeat for several SmolLM2 requests. |
+| `-generate N` | int | 6 for SmolLM2, 16 otherwise | all | Maximum new tokens. Must be positive. |
+| `-cuda` | bool | off | Nemotron, Qwen4 | Run on CUDA device 0. Needs a build with `-tags cuda`. |
+| `-tensor-bf16` | bool | off | Nemotron with `-cuda` | BF16 tensor-core projections on SM120 and SM121. |
+| `-kv-blocks N` | int | 128 | SmolLM2 | Physical KV pages, 1 to 128 (64 tokens each). |
+| `-prefix-cache-blocks N` | int | 128 | SmolLM2 | Retained prefix pages. `0` disables prefix matching. |
+| `-token ID` | int | 0 | SmolLM2 | Run only layer 0 for one token (a debugging probe). |
+| `-prefix ID` | int | -1 (unset) | SmolLM2 | With `-token`, run layer-0 attention over the two-token sequence. |
+| `-h` | bool | off | all | Print usage and the flag list. |
+
+## Rules
+
+- `-model` or `NYANFER_MODEL` is required. An explicit `-model` wins over the variable.
+- For Gemma 4, Nemotron and Qwen4 give exactly one of `-text` and `-prompt`. Empty values are rejected.
+- Only SmolLM2 accepts `-token`, `-prefix`, `-kv-blocks`, `-prefix-cache-blocks` and a repeated `-prompt`, and it does not accept `-text`.
+- `-cuda` is only available for Qwen4 and Nemotron.
+- `-tensor-bf16` requires `-cuda` and a Nemotron checkpoint.
+- Token IDs must be non-negative integers below the model's vocabulary size. Spaces around commas are allowed.
+- A `model_type` other than `llama`, `gemma4`, `nemotron_h` or `qwen4_moe` is rejected.
+
+## Output
+
+| Model and mode | Standard output | Standard error |
+|---|---|---|
+| SmolLM2 `-prompt` | `token=<id> logit=<value>` per step. With several prompts, a `prompt=<n> cached_tokens=<n> kv_blocks=<n>` line precedes each request's first token. | none |
+| SmolLM2 `-token` | One line with the layer-0 query values and the maximum absolute error. | none |
+| SmolLM2 `-token -prefix` | `layer=0 position=<i> attention[:4]=...` per position. | none |
+| Gemma 4, Nemotron `-text` | The decoded text, then a newline. Stops at the model's end tokens. | none |
+| Gemma 4, Nemotron `-prompt` | `token=<id> logit=<value>` per step. | none |
+| Qwen4 `-text` | The decoded text, then a newline. | One timing line per step. |
+| Qwen4 `-prompt` | One generated ID per line. | One timing line per step. |
+
+## Exit status
+
+| Status | Meaning |
+|---|---|
+| 0 | Success. |
+| 1 | An error, reported on standard error (bad flags, unsupported checkpoint, invalid IDs, load failure). |
+| 130 | Cancelled with Ctrl-C. |
+
+## Environment
+
+See [Environment variables](./environment.mdx).

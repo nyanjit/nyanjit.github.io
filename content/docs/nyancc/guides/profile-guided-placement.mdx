@@ -1,0 +1,52 @@
+---
+title: Profile-guided block placement
+description: Record branch counts from a training run and use them to lay out the basic blocks of each function in Linux arm64 objects.
+---
+
+For hosted C code on Linux arm64, NyanCC can instrument one object, record how often each branch is taken, and use the counts to lay out the basic blocks of every function. The normal build uses no profile.
+
+<Callout type="warn" title="Experimental">
+This is opt-in and limited to hosted Linux arm64 C objects. Any other target is an error: `branch profiles require hosted Linux ARM64 C objects`.
+</Callout>
+
+The options apply to native ELF output: `-c`, `-emit-object` and executable linking with `-o`.
+
+## Collect and use a profile
+
+Use the same compiler, sources, target and options for both compilations. For a program in `app.c`, run these commands in a writable directory that has no `app.nyp` yet:
+
+```sh
+nyancc -fnyancc-profile-generate=app.nyp -c app.c -o train.o
+cc train.o -o train
+./train
+nyancc -fnyancc-profile-use=app.nyp -c app.c -o app.o
+cc app.o -o app
+```
+
+The first command writes an instrumented object. When `./train` exits normally it creates `app.nyp`. The second compilation reads that profile and places the blocks.
+
+| Option | Meaning |
+|---|---|
+| `-fnyancc-profile-generate=PATH` | Instrument the object to record branch counts and write them to `PATH` at normal exit. |
+| `-fnyancc-profile-use=PATH` | Place blocks using the profile at `PATH`. |
+
+Use the two options in different compilations: giving both at once is an error (`cannot generate and use a branch profile together`). In a [configuration file](./configuration-files.mdx) they are `f: {nyancc-profile-generate: PATH}` and `f: {nyancc-profile-use: PATH}`.
+
+## Training runs
+
+- Train with representative input, and time and verify with separate input.
+- The path is embedded in the training object. A relative path is relative to the training process at normal exit.
+- The finalizer creates the file exclusively and aborts if it cannot open or write it. Choose a fresh file for each training run.
+- The training object omits unwind tables, so the workload must return normally: no non-local exits, no active worker threads at shutdown and no unwinding through instrumented code. The optimized build needs unwind tables, which are on by default.
+- Not supported: several instrumented objects in one executable, concurrent exits to the same path, merging profiles, forked workloads and abnormal termination.
+- To instrument a library, instrument one object and link it with an ordinary driver and libc.
+
+## What the profile covers
+
+NyanCC counts both outcomes of conditional branches, direct jumps, returns and individual switch slots. A profile holds at most 131072 counters, and a counter above 2^36 is not accepted: use a shorter training run if a count would exceed it.
+
+Counts are bound to the original control flow by function name, machine code and relocation identity. A stale function or an unknown record cancels placement for the whole object, and NyanCC reports it as a warning. A malformed profile, inconsistent flow or an unreadable file is an error. Regenerate the profile after changing the compiler, the sources, the target or the options.
+
+With a profile, NyanCC joins frequently taken edges into chains, keeps the entry block first and can invert conditions to turn hot edges into fall-throughs. Paths the training run never saw are kept. A layout that cannot encode its branches or preserve frame metadata is discarded.
+
+In Go, `ProfileGenerate` and `ProfileUse` on `Config` and `SourceOptions` are the equivalents. Set only one of them, and use the same value for every translation unit of an object.

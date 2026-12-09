@@ -1,0 +1,177 @@
+---
+title: Memory and data
+description: Loads, stores, atomics, typed Data views, stack data and captured Go memory in the NyanJIT Builder.
+---
+
+Generated code reaches memory in two ways: through raw addresses, which you are responsible for, and through typed `Data` views, which compute offsets from a Go type and check bounds for you.
+
+All loads, stores, atomics and calls are ordered operations: they execute in the order you emit them.
+
+## Loads and stores
+
+| Operation | Width | Notes |
+| --- | --- | --- |
+| `Load8(a)`, `Load16(a)`, `Load32(a)`, `Load64(a)` | 8, 16, 32, 64 | Zero-extending loads. |
+| `LoadBits(a, bits)` | 8, 16, 32, 64, 128 | Little-endian at every width, including 128 bits. |
+| `Store8(a, v)` | stores the low 8 bits | `v` may be 8, 16, 32, 64 bits or native. |
+| `Store16(a, v)` | stores the low 16 bits | `v` is 16 or 64 bits. |
+| `Store32(a, v)` | stores the low 32 bits | `v` is 32 or 64 bits. |
+| `Store64(a, v)` | stores 64 bits | `v` is 64 bits. |
+| `StoreBits(a, v)` | the width of `v` | Little-endian at every width, including 128 bits. |
+
+The address can be a native, 64-bit or 32-bit value. It must be valid for the entire access. Accesses up to 32 bits may be at any byte alignment in ordinary user memory, without atomicity guarantees. Wider accesses require the target's alignment. Cast other widths explicitly before a store:
+
+```go
+p := b.ParamNative()
+b.Store32(p, b.ConstBits(32, 0xdeadbeef))
+b.Store8(b.Add(p, b.ConstNative(4)), b.ConstBits(8, 0x7f))
+b.StoreBits(b.Add(p, b.ConstNative(8)), b.ConstBits(64, 1))
+b.Return(b.Load16(b.Add(p, b.ConstNative(1))))
+```
+
+On a zeroed 16-byte buffer, this leaves `ef be ad de 7f 00 00 00 01 00 00 00 00 00 00 00` in memory (the 32-bit store is little-endian) and returns `0xadbe`, the 16 bits at offset 1.
+
+<Callout type="info" title="Byte order">
+`LoadBits` and `StoreBits` are little-endian at every width. `ReverseBytes(x)` reverses the byte order of a 16-, 32-, 64- or 128-bit value for big-endian data, and raw IR loads and stores can also be big-endian at every width. Memory operations record their byte order explicitly, so addressing selection never changes it.
+</Callout>
+
+To pass an output buffer to generated code, give its address with `execution.Words`:
+
+```go
+buf := make([]byte, 16)
+code.Call(execution.Words(&buf[0])...)
+```
+
+Make sure the buffer is not empty. The call keeps it alive, and heap objects do not move, so you do not need to pin it.
+
+### Stores of Go pointers
+
+`Store64` emits no write barrier and must not store Go pointers. `StorePointer(address, value)` stores a Go pointer or nil with Go's write barrier, but it lowers only in particular configurations; see [Go pointers](../advanced/go-pointers.mdx).
+
+## Atomics
+
+`AtomicLoad(address, bits)`, `AtomicStore`, `AtomicAdd`, `AtomicAnd`, `AtomicOr`, `AtomicXor`, `AtomicSwap` and `AtomicCompareSwap(address, expected, replacement)` are sequentially consistent atomics of 8, 16, 32 or 64 bits (or native), as Go's `sync/atomic` is, on every target and at both tiers. `Fence()` is a sequentially consistent fence.
+
+- Loads and read-modify-write operations return the old value, zero-extended. Stores and fences return no value.
+- `AtomicCompareSwap` returns the old value; the swap happened exactly when it equals `expected`.
+- Atomics order plain loads and stores around them, so generated code and Go code can share memory through them.
+- The address must be naturally aligned.
+- Like calls, atomics expire indexed `Data` views.
+
+```go
+p := b.ParamNative()
+old := b.AtomicAdd(p, b.ConstBits(64, 5))
+b.Return(old)
+```
+
+Called with a pointer to a `uint64` that holds zero, this returns `0` and leaves `5` in memory.
+
+`Prefetch(address, ir.PrefetchRead)` or `ir.PrefetchWrite` hints that an address will soon be read or written. It is only a hint: it never faults, even for nil or an unmapped address, has no effect on results, and takes no locality options. It stays in order with memory operations and is never removed.
+
+### Spin hints
+
+`Hint(ir.HintSpinPause)` emits the target's spin-wait hint at that point. Put one in each poll of a spin loop, as PostgreSQL's `spin_delay` does. `Hint(ir.HintNop)` emits the target's no-op.
+
+| Target | `HintSpinPause` | `HintNop` |
+| --- | --- | --- |
+| amd64, 386 | `pause` | `nop` |
+| arm64 | `isb` | `nop` |
+| riscv64 | `pause` (Zihintpause) | `nop` |
+| ppc64le | `or 27,27,27` | `nop` |
+| loong64 | `ibar 0` | `nop` |
+
+```go
+flag := b.ParamNative()
+spins := b.Var(b.ConstNative(0))
+loop, done := b.NewLabel(), b.NewLabel()
+b.Bind(loop)
+b.Branch(b.Compare(b.AtomicLoad(flag, 32), ir.BranchNotEqual, b.ConstBits(32, 0)), done)
+b.Hint(ir.HintSpinPause)
+b.Set(spins, b.Add(b.Get(spins), b.ConstNative(1)))
+b.Jump(loop)
+b.Bind(done)
+b.Return(b.Get(spins))
+```
+
+A hint changes no register, flag or memory and orders no memory, so the loop must still read the polled word with an atomic load or a fence. It is never removed and never moved across memory operations or calls. riscv64's `pause` needs no CPU profile, because a core without Zihintpause runs it as a no-op. arm64 uses `isb` rather than `yield`, which runs as a no-op on cores without SMT and so gives no back-off.
+
+A loop like this one cannot be preempted by the Go runtime unless it is in an [async-safe scope](./scopes.mdx#async-safe-scopes) of a Go-managed function. Bound the wait, or run it on a thread you can afford to occupy.
+
+### Faulting accesses
+
+A load or store followed by `OnFault(handler)` ends its block at the access. If it faults, your own signal handler resumes the function at the `handler` label, and `FaultAddress()` reads the address. This lets a binary translator or a runtime with guard pages emit a plain access instead of a software check. It needs a fault table and a signal handler that you provide; see [Faulting accesses](../advanced/faulting-accesses.mdx). Atomics and `StorePointer` cannot be guarded, and Go-managed functions do not support it.
+
+## Data views
+
+A `Data` view describes a scalar, struct, array or slice in the host's Go layout. The Builder computes field offsets, alignment and element strides from the Go type, so you write `args.Field("Grid[1][2]")` instead of byte offsets.
+
+| Constructor | View of |
+| --- | --- |
+| `ValueParam[T](b)` | A struct or array passed by value (read-only). |
+| `PointerParam[T](b)` | A `*T` (writable). |
+| `SliceParam[E](b)` | A `[]E` (elements writable). |
+| `StackData[T](b)` | A zeroed `T` in the function's frame (writable). |
+| `ValueCell[T](b, &v)` | A Go value captured by address (read-only). |
+| `SliceCell[E](b, s)` | A Go slice captured by address (read-only). |
+
+The first three consume one entry parameter each and are described in [Calling generated code from Go](../calling-from-go.mdx#struct-array-and-slice-parameters), including the methods on `Data` (`At`, `Field`, `Load`, `Store`, `Len`, `Index`, `Addr`, `Base`, `Rebase`), the bounds-check rules and what is writable.
+
+Data views embed this process's Go layouts and addresses, so a program that uses them records the host pointer width (`ir.Program.HostPointerBits`) and lowers only for targets of that width. A Builder bound to another width with `NewBuilderFor` refuses them.
+
+### Stack data
+
+`StackData[T](b)` declares a zeroed, function-lifetime `T` in the generated function's frame (or in the workspace when the function has no platform stack) and returns a writable view. `T` must be a pointer-free scalar, struct or array, and its Go size and alignment give the area's. Each access computes the address afresh, so the view works in any block.
+
+```go
+x := b.ParamNative()
+counts := nyanjit.StackData[[16]uint32](b)
+outOfBounds := b.NewLabel()
+slot := counts.Index(b.And(x, b.ConstNative(15)), outOfBounds)
+slot.Store(b.Add(slot.Load(), b.ConstBits(32, 1)))
+b.Return(b.CastNative(slot.Load()))
+b.Bind(outOfBounds)
+b.Return(b.ConstNative(0))
+```
+
+Every call starts from zeroed counts, so this returns `1`. [Raw IR](../advanced/raw-ir.mdx) declares the same storage with `Program.StackAreas` and `OpStackAddress`.
+
+### Captured Go memory
+
+`ValueCell` and `SliceCell` capture Go memory for read-only access without copying it, and return `Data` views like those of `ValueParam` and `SliceParam` whose addresses are compiled in instead of passed.
+
+```go
+values := []uint32{10, 20, 30}
+offset := uint32(7)
+b := nyanjit.NewBuilder()
+index := b.ParamNative()
+outOfBounds := b.NewLabel()
+value := nyanjit.SliceCell(b, values).Index(index, outOfBounds).Load()
+b.Return(b.CastNative(b.Add(value, nyanjit.ValueCell(b, &offset).Load())))
+b.Bind(outOfBounds)
+b.Return(b.ConstNative(0))
+program, err := b.Finish()
+if err != nil { log.Fatal(err) }
+
+code, err := nyanjit.Compile(program, compile.TargetSpec{}, compile.Func{ABI: abi.C})
+if err != nil { log.Fatal(err) }
+defer code.Close() // also unpins values and offset
+result, err := code.Call(1)
+if err != nil { log.Fatal(err) }
+fmt.Println(result) // 27; an out-of-bounds index returns 0
+```
+
+- `ValueCell` takes a pointer-free scalar, struct or array, as `StackData` does. `SliceCell` takes the element types that `SliceParam` does; its `Len` is the length captured when the cell was created, and `Index` checks bounds against it.
+- `Store` on either view, or on any view derived from it, is rejected.
+- Both pin the memory they capture and register its release on the program. The pins end when the last `Code` built from the program is closed, however many units, templates and codes were lowered and bound from it. A later `Bind` returns `execution.ErrClosed`. A program that is never bound keeps its pins until it, and everything lowered from it, becomes unreachable.
+- Go code must not write the captured memory while generated code may read it.
+- The views load each field at its natural Go alignment.
+
+`builder.ValueCell` and `builder.SliceCell` are the same constructors on the lower-level `builder.Builder`, returning an error; a copy of a `builder.Builder` pins the captured memory again for its own program.
+
+### Indexed addresses
+
+`IndexedAddress(base, index, count, scale, outOfBounds)` is the raw-address form of `Index`. It branches to `outOfBounds` unless `index` is below `count` (unsigned), then continues in a fresh in-bounds block with `base + index*scale`. Its three scalar operands must have the same width. The returned address cannot be stored in a `Var` or passed across control edges, so check again in each block. The raw address still requires a valid backing allocation and your own lifetime discipline.
+
+## Frame values
+
+`ReturnAddress()` returns the native-width address the function returns to, and `FrameAddress()` returns the function's canonical frame address (the stack pointer just before the call that entered it). `FrameAddress` lowers only in C-ABI functions of `ContextForeign` or `ContextExternal` with a platform stack. They are used for unwinding and checkpoints; see [Unwinding](../advanced/unwinding.mdx) and [Checkpoints](../advanced/checkpoints.mdx).

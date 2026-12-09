@@ -1,0 +1,20 @@
+{
+  "title": "NyanJIT",
+  "description": "Native code generation from Go, without cgo",
+  "icon": "Zap",
+  "root": true,
+  "pages": [
+    "index",
+    "getting-started",
+    "examples",
+    "---Builder guide---",
+    "...builder",
+    "calling-from-go",
+    "---Compiling---",
+    "...compiler",
+    "---Advanced topics---",
+    "...advanced",
+    "---Reference---",
+    "...reference"
+  ]
+}

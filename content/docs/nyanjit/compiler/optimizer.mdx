@@ -1,0 +1,169 @@
+---
+title: Optimizer passes
+description: Opt in to IR-to-IR rewrites before compilation, and fall back safely when they do not help.
+---
+
+The `opt` package runs optional rewrites on a sealed program before you compile it. **The compiler runs none of them by default.** Compilation gives you what you wrote; you apply a pass when you know the program has a shape it helps.
+
+```go
+import "github.com/nyanjit/nyanjit/opt"
+
+rewritten, err := opt.Pipeline{opt.SharedPredicates{}}.Run(program)
+```
+
+`opt` is separate from `compile`: passes belong to your front end, not to `compile.Func`. Import `opt` alongside `nyanjit`, `compile` and `backend/abi`.
+
+## Pipelines
+
+An `opt.Pipeline` is an ordered slice of passes. `Run(in ir.Input)` applies them in order and returns a `*ir.SealedProgram`:
+
+- A mutable `*ir.Program` input is cloned first, so you can keep using it. A sealed input is reused as it is.
+- Each pass's output is validated before the next pass sees it. An invalid input fails before any pass runs.
+- An empty pipeline, or one whose passes all report no change, returns the same `*ir.SealedProgram` pointer, so `rewritten == program` tells you nothing happened.
+- A nil pass is an error, including a typed nil held in a `Pass` interface.
+- An error names the pass's zero-based index and Go type, such as `opt: pass 1 (main.bad): ...`. It wraps the pass's own error, so `errors.Is` and `errors.As` reach it, including `*ir.ValidationError`.
+- The result owns its storage independently of pass state. A pipeline may run concurrently when its passes may.
+
+## Shared predicates
+
+`opt.SharedPredicates` is the built-in pass. It targets a branch whose predicate reuses the same comparison in several places:
+
+```go
+b := nyanjit.NewBuilder()
+x, y, z := b.ParamNative(), b.ParamNative(), b.ParamNative()
+a := b.CompareImmediate(x, ir.BranchEqual, 1)
+c := b.CompareImmediate(y, ir.BranchEqual, 2)
+d := b.CompareImmediate(z, ir.BranchEqual, 3)
+pred := a.And(c).Or(a.And(d)).Or(c.And(d)) // each comparison appears twice
+yes := b.NewLabel()
+b.Branch(pred, yes)
+b.Return(b.Const(0))
+b.Bind(yes)
+b.Return(b.Const(1))
+original, err := b.Finish()
+```
+
+The compiler expands predicate subtrees node by node, shared ones included, so this lowers to six compare-and-branch pairs on arm64:
+
+```asm
+0000  cmp X0, #1
+0004  b.ne 0x10
+0008  cmp X1, #2
+000c  b.eq 0x38
+0010  cmp X0, #1
+0014  b.ne 0x20
+0018  cmp X2, #3
+001c  b.eq 0x38
+0020  cmp X1, #2
+0024  b.ne 0x30
+0028  cmp X2, #3
+002c  b.eq 0x38
+0030  movz X0, #0x0
+0034  ret
+0038  movz X0, #0x1
+003c  ret
+```
+
+After `SharedPredicates` each comparison runs at most once on any path:
+
+```asm
+0000  cmp X0, #1
+0004  b.eq 0x1c
+0008  cmp X1, #2
+000c  b.ne 0x28
+0010  cmp X2, #3
+0014  b.eq 0x30
+0018  b 0x28
+001c  cmp X1, #2
+0020  b.eq 0x30
+0024  b 0x10
+0028  movz X0, #0x0
+002c  ret
+0030  movz X0, #0x1
+0034  ret
+```
+
+The rewrite turns the predicate into an ordered decision graph of single-comparison branches, and does so only when the comparison count drops. It leaves trees alone, and returns no change if no branch is reduced. Switches and return values are preserved. An always-true or always-false predicate becomes a jump.
+
+### Options
+
+```go
+opt.SharedPredicates{StepsPerNode: 8}
+```
+
+`StepsPerNode` bounds the Boolean-operation work per predicate as a multiple of its expanded node count. Zero selects 4, and there is no fixed ceiling. A branch that exhausts its allowance is left unchanged. Raising it can allow more reductions, at the price of more pass time and temporary memory. A negative value permits no work, so the input is returned unchanged.
+
+The program-wide budget of 16,384 expanded predicate nodes (`ir.MaxPredicateNodes`) applies to the input before rewriting; a pass cannot rescue a program that already exceeds it.
+
+## Compile the original as a fallback
+
+A rewrite is not always an improvement:
+
+- Moving a comparison into a later block can lose arithmetic-flag reuse and add operand transfers. Carry and overflow comparisons keep their anchor, but flag reuse works only when the comparison stays in the original block.
+- In the SSA pipeline, values that stay live across the new decision blocks can need more registers, larger frames and extra transfers. A program can shrink overall while individual programs grow several-fold, especially on 386.
+- A rewritten program can exceed the stack budget (the call-frame limit for `ContextNative` entries is 640 bytes, 240 on 32-bit hosts) or an allocation limit where the original compiled. An allocation limit reports `compile.ErrBackendLimit`.
+- `Lower` accepting a rewritten program does not mean `nyanjit.Compile` can bind it.
+
+Do not assume smaller code or that a given target accepts the result. Keep the original and use it when the rewrite is rejected:
+
+```go
+original, err := b.Finish()
+if err != nil {
+	return err
+}
+program, err := opt.Pipeline{opt.SharedPredicates{}}.Run(original)
+if err != nil {
+	return err
+}
+spec, fn := compile.TargetSpec{}, compile.Func{ABI: abi.C}
+code, err := nyanjit.Compile(program, spec, fn)
+if err != nil {
+	code, err = nyanjit.Compile(original, spec, fn)
+	if err != nil {
+		return err
+	}
+}
+defer code.Close()
+```
+
+To keep the rewrite only when it helps, lower both and compare `Unit.Report().CodeBytes()`. On the example above the code shrinks from 64 to 56 bytes on arm64.
+
+```go
+u1, _ := compile.Lower(target, original, fn)
+u2, _ := compile.Lower(target, program, fn)
+if u2.Report().CodeBytes() > u1.Report().CodeBytes() {
+	program = original
+}
+```
+
+The same rewritten program can be compiled for different targets and tiers. Measure the pass and the compile separately on programs with sharing: the pass can spend time and memory on a bounded trial before it returns unchanged.
+
+## Writing a pass
+
+A pass implements:
+
+```go
+type Pass interface {
+	Run(p *ir.SealedProgram) (*ir.Program, error)
+}
+```
+
+The input is validated, immutable and borrowed. Read it through its accessors and `Analysis()`, and never modify their storage. Return an independent mutable `*ir.Program` (usually `p.Clone()` with edits), or `nil, nil` when nothing changes. A pass must preserve the input's semantics: validation checks structure and types, not that the meaning is the same.
+
+```go
+type report struct{}
+
+func (report) Run(p *ir.SealedProgram) (*ir.Program, error) {
+	log.Printf("%d instructions", p.Len())
+	return nil, nil // unchanged
+}
+
+program, err := opt.Pipeline{report{}, opt.SharedPredicates{}}.Run(original)
+```
+
+A custom pass that caches mutable state must synchronize its own access if the pipeline runs concurrently. Cloning does not duplicate ownership of external resources: the finalizer list is shared with the clone (see [sealed programs](./sealed-programs.mdx)).
+
+## See also
+
+- [Sealed programs](./sealed-programs.mdx) for the input and output type.
+- [IR predicates](../reference/ir/predicates.mdx) for what a predicate expression is.

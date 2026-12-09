@@ -1,0 +1,96 @@
+---
+title: Types
+description: Scalar, vector and mask types, and native-width values that lower correctly for every target.
+---
+
+`ir.Type` (an alias of `abi.ValueType`) is `{Kind, Lanes, LaneBits}`.
+
+| Kind | Valid shapes |
+|---|---|
+| `ScalarKind` | `Lanes == 1`, and `LaneBits` of 8, 16, 32, 64 or 128, or `NativeWidth` (see [Native values](#native-values)). |
+| `VectorKind` | `Lanes >= 2`, `LaneBits` of 8, 16, 32 or 64, and at most 512 bits in total. |
+| `MaskKind` | `2 <= Lanes <= 64` and `LaneBits == 1`: one boolean per lane, with a private physical representation. |
+
+`ir.Scalar(bits)`, `ir.Vec(lanes, bits)` and `ir.Mask(lanes)` construct types. They return the zero `Type` for an invalid shape. `ir.Native()` is `Scalar(NativeWidth)`.
+
+## Instruction types
+
+- **Scalars.** An instruction's type is `Type` if set. Otherwise it is `Scalar(Bits)`, where `Bits == 0` means 64. A scalar instruction has `Bits` of 0, 8, 16, 32 or 64, or `NativeWidth` on the integer operations listed [below](#native-values). An explicit scalar `Type` must equal `Scalar(width)`. No instruction produces a 128-bit scalar.
+- **Vectors and masks.** These need an explicit `Type`.
+  - For a vector, `Bits` is the lane width.
+  - `OpVCompare` and `OpVFCompare` are the exceptions: their `Type` is the mask, and their `Bits` is the lane width of their input vectors.
+  - A mask label parameter has `Bits == 64`.
+- **128-bit integers.** These exist only as pairs of 64-bit values, low word first:
+  - `ResultParts` for a 128-bit return;
+  - two `Initial` values and two `OpGet`/`OpSet` parts for a 128-bit Var;
+  - two entry parameters.
+
+## Integers and floats
+
+Scalars are untyped bit patterns. Integer operations treat them as unsigned or two's complement as each opcode says. Floating-point operations treat 32- and 64-bit scalars as IEEE 754 binary32 and binary64 bit patterns. There is no separate float type, and lowering chooses the register bank.
+
+## Narrow values in registers
+
+Values narrower than the target register are kept zero-extended. Comparisons in branch predicates read that register image (see [Predicates](./predicates.mdx#comparison-width)).
+
+## Native values
+
+A native value is an integer scalar of the target's pointer width: 32 bits on 386, 64 bits on the other targets. It lets one program, built on any host, lower correctly for every target. Its width is the marker `ir.NativeWidth` (`abi.NativeWidth`, 255): `Bits == NativeWidth`, type `ir.Native()`. The marker is not a number of bits, and `Native().Bits()` is 0. `Bits == 0` keeps meaning 64 bits.
+
+### Where native is accepted
+
+Native is accepted wherever an integer operation accepts both 32 and 64 bits. It is the same width only as another native value: `OpAdd` of a native and a 64-bit value is invalid on every host and target. Native values can appear in:
+
+- entry parameters, constants, label parameters, scalar Vars, `OpGet`/`OpSet`, results (`Result`, `ResultParts`, `TermReturn`), entry and call words (`Signature`), call arguments and results, and `OpCallResult` and `OpSyscall` results;
+- `OpAdd`, `OpSub`, `OpMul`, `OpAddScaled`, `OpAnd`, `OpOr`, `OpXor`, the shifts and rotates (immediate and by a value; a native count is accepted too), `OpCompare` and branch predicates, `OpSelect`, the `TermSwitch` selector, minimum and maximum, division and remainder, `OpMulHigh`/`OpMulHighSigned`, the carry operations, the bit counts and `OpReverseBytes`;
+- atomics of `Bits == NativeWidth` (pointer-sized atomics);
+- addresses: memory operations, atomics, `OpPrefetch`, `OpVLoad`/`OpVStore`, the address of `OpStorePointer` and tail-call targets; and the values that are addresses: `OpStackAddress`, `OpReturnAddress`, `OpFrameAddress` and checkpoint operands. The value `OpStorePointer` stores may be native or 64 bits.
+
+Floating-point operations and conversions, vector lanes, the access widths of `OpLoad8/16/32/64` and `OpStore8/16/32/64` (a stored value too) and the lane widths of `OpVCompare`/`OpVFCompare` reject native. A front end casts first. Every fixed 32- and 64-bit form the IR accepts stays valid, for example a 64-bit `OpStackAddress`, and lowering checks those against the target. A result word is native in every return or in none.
+
+### Casts
+
+`OpCastUnsigned` truncates or zero-extends to or from native as the width resolves:
+
+- `CastUnsigned(x, NativeWidth)` gives 32 bits on 386 and 64 bits elsewhere.
+- `CastUnsigned(native, 64)` zero-extends on 386 and is a no-op elsewhere.
+
+`OpSignExtend` to a native result takes `Imm` 8, 16 or 32. `OpSignExtend` with `Imm == NativeWidth` sign-extends a native input to a 64-bit result: that is `Imm` 32 on 386, and a no-op elsewhere.
+
+### Immediates
+
+A native constant's `Imm` is a 64-bit pattern, and validation accepts any value. At 32 bits it must be the zero or the sign extension of its low 32 bits, which become the constant. So `-8` and `0xffffffff` are portable, and a 64-bit host address is rejected on 386 rather than truncated.
+
+The same rule applies to:
+
+- the `Immediate` of a predicate comparison with a native operand (it becomes the low 32 bits, zero-extended for an equality or unsigned condition and sign-extended for a signed one);
+- a value that `compile.Func.Constants` binds to a native symbol constant.
+
+An immediate shift or rotate count of a native value is below 32, so it is valid at both widths. A native value fills its register at its width on every target, so signed comparisons of native operands agree everywhere.
+
+### Resolution
+
+`(*SealedProgram).Resolve(pointerBits)` returns the program with every native width replaced by `pointerBits`, 32 or 64. It rewrites:
+
+- `Bits`, and a `Native()` `Type` (it becomes `Scalar(pointerBits)`);
+- Vars, label `ParamBits` and `ParamTypes`;
+- the entry, call and `Effect` signature words;
+- the `OpSignExtend` from `NativeWidth`, and the immediates above.
+
+It returns a `*ValidationError` for an immediate that does not fit, or when `HostPointerBits` is set and differs from `pointerBits`. A program without native values is returned itself. Other results are cached per width, so repeated resolutions copy once.
+
+The compiler does not copy a native program for the baseline engine. That covers `compile.Lower` at `TierBaseline`, programs `TierOptimized` hands to the engine, and `compile.Stream` segments. The engine reads a native width as the target's pointer width as it reads the program, with the same checks and errors as `Resolve`: a constant, bound value or comparison immediate that does not fit 32 bits is `ErrInvalidFunction`. A Stream's checker and recording read the segments as written, so the native rules hold for them. A native program costs what the same program of the target's width costs there.
+
+The paths that read widths throughout lower a resolved copy:
+
+- the SSA pipeline (the `TierOptimized` fallback, taken by programs with vector operations on most targets and by operations the engine does not lower);
+- the vector legalizer of the baseline tier (whole programs with vector operations or the integer and float minimum and maximum, which it expands, and a Stream's segments from its first vector on);
+- `Unit.RegisterScopes` and `compile.Emitter` fragments.
+
+`irinterp.Options.PointerBits` resolves for the interpreter. See [Compiler tiers](../../compiler/tiers.mdx) for the engines.
+
+### Host-tied programs
+
+`Program.HostPointerBits` records that a program embeds the Go layouts or addresses of a process with that pointer width. The Builders set it when they create a `Data` view (`ValueParam`, `PointerParam`, `SliceParam`), a `StackData` area or a `ValueCell` or `SliceCell`. Validation requires it when `ParameterTypes` has an entry.
+
+Resolving such a program for another width fails, so `compile.Lower`, `compile.Emitter` and `irinterp.Run` reject it with `ErrInvalidFunction` (`ir.ErrInvalidProgram` for the interpreter). A `compile.Stream` cannot see it, because segments do not carry it. Instead, a Builder bound to a target (`nyanjit.NewBuilderFor`) whose pointer width differs from the process's refuses those views with `ErrInvalidFunction`.

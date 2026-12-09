@@ -1,0 +1,142 @@
+---
+title: Targets
+description: Choose what to generate code for with TargetSpec, share one Target, and describe each function with compile.Func.
+---
+
+A **target** says what machine code to generate: the architecture, the CPU features it may use, how SIMD operations are lowered, and which compilation tier does the work. A **function description** (`compile.Func`) says how one function is entered and what it may do. `compile.Lower` takes both.
+
+## TargetSpec
+
+```go
+type TargetSpec struct {
+	Architecture  string        // "" means the host
+	CPU           abi.CPUProfile
+	Vectors       compile.VectorPolicy
+	Tier          compile.Tier
+	LoopAlignment int
+}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `Architecture` | One of `amd64`, `arm64`, `386`, `riscv64`, `loong64` or `ppc64le`. Empty selects the host. An unknown name returns an error matching `compile.ErrUnsupported`. |
+| `CPU` | An `abi.CPUProfile{Level, Extensions}`. The zero value selects the detected host CPU for the host architecture, or the architecture's baseline when you name another one. See [CPU profiles](../reference/cpu-profiles.mdx). |
+| `Vectors` | How portable SIMD operations are lowered. See [Vector policy](#vector-policy). |
+| `Tier` | `compile.TierOptimized` (the zero value) or `compile.TierBaseline`. See [tiers](./tiers.mdx). |
+| `LoopAlignment` | Pads the code before each loop header so it starts at a multiple of this many bytes from the start of the function body. Zero (the default) means 16. Use 32 or 64 for wider alignment and 1 for no padding. Other values are invalid. |
+
+Targets other than the host can be listed and, for external code, encoded, but not run. See [cross-target listings](./listings.mdx#cross-target-listings) and [call contexts](#call-contexts).
+
+### Loop alignment
+
+Both tiers align loop headers relative to the generated body, by default to 16 bytes, so a listing of a function with a loop shows nop padding before the loop header. `NewTarget` treats 0 and 16 as the same Target, and `Target.Spec()` reports the 16. Padding costs code size and can affect performance, and `LoopAlignment: 1` turns it off. Stubs that only rejoin the hot path, such as a write-barrier slow path, do not make their target a loop header. `Template.Bind`, `Template.BindIn` and `Arena.BindAll` place non-hardened bodies at least 64-byte aligned, so the alignment is absolute for them. Hardened entries are only 16-byte aligned (see [hardening](./hardening.mdx#entry-placement)), so 32- and 64-byte alignment is then relative only. When you place the bytes from `Bytes` or `LinkAt` yourself, start each body at a multiple of the alignment in effect (16 unless you set another). A function near a branch or literal-pool reach limit can exceed the limit when padding is enabled; set `LoopAlignment` to 1 to opt out.
+
+### Vector policy
+
+`VectorPolicy` has no exported fields. Create one with one of three constructors:
+
+| Constructor | Effect |
+| --- | --- |
+| `compile.VectorsAuto()` | The zero value. Uses the SIMD extensions the resolved CPU supports. |
+| `compile.VectorsOff()` | Lowers every vector operation to scalar lanes. |
+| `compile.VectorsRequire(ext...)` | Uses exactly the named extensions and adds them to the CPU requirement. Names: `sse2` and `pclmulqdq` (amd64, 386), `neon` and `pmull` (arm64), `lsx` and `lasx` (loong64), `vsx` (ppc64le). `NewTarget` rejects one the architecture cannot use, or one an explicit CPU profile lacks. With no names it equals `VectorsOff`. |
+
+`target.Vectors()` reports what the target will do:
+
+```go
+info := target.Vectors()
+fmt.Println(info.PreferredBits, info.Features) // 128 [neon pmull] on a typical arm64 host
+```
+
+`VectorInfo.Lowering` estimates, per operation and type, whether the result is native, expanded, split or scalarized. After lowering, `Unit.Report().VectorOperations()` lists what actually happened. See [SIMD](../builder/simd.mdx) for the operations themselves.
+
+## Creating and sharing a Target
+
+```go
+target, err := compile.NewTarget(compile.TargetSpec{})
+if err != nil {
+	return err
+}
+```
+
+`NewTarget` validates the spec and returns a `compile.Target`. A Target holds what every lowering for it shares: the resolved CPU profile and vector policy, and a pool of compilation buffers that saves allocation work. It is safe for concurrent use, so create one per target and share it between goroutines.
+
+Equal specs (the same values, ignoring the case, order and repetition of CPU names) return the same Target, so calling `NewTarget` repeatedly is a cheap lookup. After a few hundred distinct specs have been cached, further specs get a Target of their own. `nyanjit.Compile` uses the same cache.
+
+A Target only saves work. Without `Harden`, the same program and function settings give identical code from a fresh Target, a warm one, or one under concurrent load.
+
+The `Target` interface has three methods:
+
+| Method | Returns |
+| --- | --- |
+| `Spec()` | The spec the target was made from, with CPU names lower-cased, extensions sorted and deduplicated, and a zero `LoopAlignment` reported as 16. |
+| `Architecture()` | The resolved architecture name. |
+| `Vectors()` | The SIMD baseline and a per-operation lowering estimate. |
+
+`NewTarget` errors:
+
+| Cause | Matches |
+| --- | --- |
+| Unknown architecture, or `TierBaseline` on an architecture without a baseline engine | `compile.ErrUnsupported` |
+| Invalid CPU profile, unknown tier or bad `LoopAlignment` | `compile.ErrInvalidFunction` and `abi.ErrInvalidSpec` |
+| A vector extension the architecture or CPU cannot use | `compile.ErrBackendLimit` |
+| An extension beyond an explicit CPU profile | `compile.ErrCPUUnsupported` |
+
+Whether the host can run the code is checked later, when a template is encoded. See [symbols and errors](./symbols-and-errors.mdx).
+
+## Function settings
+
+`compile.Func` describes one function:
+
+```go
+f := compile.Func{
+	ABI:   abi.C,
+	Stack: compile.StackPolicy{Practice: abi.StackPlatform, BytesAvailable: 4096},
+}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `ABI` | The entry convention, `abi.C` or `abi.Go`. Each call the function makes picks its own callee convention. See [ABIs](../builder/abi.mdx). |
+| `Context` | How the function is entered and what it may call. See [call contexts](#call-contexts). |
+| `Stack` | A `compile.StackPolicy{Practice, Pointer, BytesAvailable}`. `abi.StackNoUse` leaves the stack pointer alone and spills to a workspace that `Code.Call` supplies. `abi.StackPlatform` allows an aligned frame of up to `BytesAvailable` bytes; calls and system calls require it. `Pointer` takes the default, `abi.StackPointerReserved`. |
+| `AssumePointerFree` | Required for Go-managed functions. It asserts that generated frames hold no Go pointers the garbage collector must see. |
+| `PreferCompactLoops` | Permits amd64 `LOOP` and ppc64le CTR countdown loops where register and flag liveness allow. On ppc64le, calls, other CTR users and, in a `ContextGoManaged` function, async-safe scopes prevent the fusion. |
+| `PreferSelectReturns` | Lets the optimized tier on arm64 return one of two register values with `CSEL` instead of a branch. See [switches and selects](./tuning.mdx#select-returns). |
+| `MinJumpTableRanges`, `MinValueTableCases` | Control jump tables and constant lookup tables for `Switch`. See [switch lowering](./tuning.mdx#switch-lowering). |
+| `LateBlockSearchDepth` | Lets the baseline engine allocate a loop block's predecessor first when the block is entered only from later in the layout. See [block order](./tuning.mdx#late-blocks). |
+| `PCRelativeSymbols` | For `ContextExternal` functions, emits direct calls to bare C symbols on arm64, amd64 and 386. See [direct calls](./symbols-and-errors.mdx#direct-calls-in-object-code). |
+| `SkipDeadVarInitializers` | Lets the baseline engine skip a Var's initial value when nothing reads it before the Var is set. By default every initial value is written, to the Var's register or its home, so a frame never holds stale data from earlier code. A Var that lives in registers alone gets no home. Front ends that give every local an initial value they rarely read, such as Wasm, save moves and stores by setting it. `Harden` ignores it. |
+| `Harden` | Constant blinding, randomized entry placement and bounds-edge speculation protection. See [hardening](./hardening.mdx). It also keeps `Switch` as a compare tree and turns off `PreferSelectReturns`. |
+| `Constants` | Compile-time values for symbols. See [symbols](./symbols-and-errors.mdx#symbols). |
+| `CheckSegments` | Makes a baseline-tier [Stream](./lowering.mdx#streams) check every IR rule. |
+| `ZeroExtendedNarrow` | A convention between functions compiled with it: narrow integer parameters arrive, and narrow integer results leave, zero-extended. Callers must pass such arguments; other upper bits give undefined behavior. |
+
+### Call contexts
+
+`Func.Context` states how the generated code is entered. It decides which calls the function may make and what Bind does with it.
+
+| Context | Entered from | May call | Requires |
+| --- | --- | --- | --- |
+| `ContextNative` (the default) | Go, through `Code.Call`, `Code.Func` or `Code.LeafFunc`, on a goroutine stack | Nothing: a leaf function | None. Frames are limited to 640 bytes (240 on 386) because there is no stack check. |
+| `ContextForeign` | A foreign (non-Go) thread; a C ABI entry | C functions | `abi.C` and `abi.StackPlatform` |
+| `ContextGoManaged` | Go, or a C entry reached through a Go runtime callback | Go functions directly; C functions through the runtime gateway | `AssumePointerFree` and `abi.StackPlatform`. Binding registers the frame with the Go runtime. |
+| `ContextExternal` | Outside this process, for example from an executable file | C functions, system calls | Nothing. Templates link with `Bytes` or `LinkAt`; `Bind` returns `ErrExternalCallOnly`, or `execution.ErrInvalidCodeOptions` for a template with [direct branch relocations](./symbols-and-errors.mdx#direct-calls-in-object-code). |
+
+Calling Go, calling C and system calls are covered in [Calling Go](../builder/calling-go.mdx) and [FFI](../builder/ffi.mdx). The limits that bind code to a context are listed in [Safety](../reference/safety.mdx).
+
+<Callout type="info" title="Which architectures can encode">
+Units for any architecture give exact reports and listings on any host. A `ContextExternal` template also encodes for any architecture and CPU profile valid for it. Templates of the other contexts embed this process's runtime state, so they need the host architecture and a CPU profile the host supports.
+</Callout>
+
+## Units and templates
+
+`compile.Lower(target, program, f)` returns a `*compile.Unit`. From it:
+
+- `Report()` returns an `abi.Report` without encoding anything.
+- `Listing()` and `ListingSymbolic()` return assembly text.
+- `Template()` encodes the body on first request and returns the same immutable `*execution.Template` afterwards.
+- `FrameTable()` describes the code's frames for native unwinders. See [frame tables](../advanced/frame-tables.mdx).
+- `FaultTable()` lists, for each [faulting access](./tiers.mdx#faulting-accesses), the code range where it may fault and the offset where its handler starts. It is empty for a function without faulting accesses.
+
+A template owns the encoded bytes, the relocations that still need symbol values, and the report. See [lowering](./lowering.mdx) for how to bind it and [symbols and errors](./symbols-and-errors.mdx) for relocations.

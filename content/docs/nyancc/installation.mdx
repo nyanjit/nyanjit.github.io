@@ -1,0 +1,124 @@
+---
+title: Installation
+description: Build the NyanCC command from source next to a NyanJIT checkout, and check that it works.
+---
+
+NyanCC is distributed as Go source. Today you build the `nyancc` command from a clone, next to a clone of NyanJIT. There is no binary release yet, and `go install` does not work yet: the NyanCC module resolves NyanJIT from a sibling directory until tagged NyanJIT modules are published.
+
+<Callout type="warn" title="Developer preview">
+The command line and the Go APIs can change during v0. NyanCC implements a large subset of C23 and the GNU extensions that real programs need; full conformance with the standard has not been verified. Start with Linux on arm64 or amd64.
+</Callout>
+
+## Requirements
+
+| Requirement | Why |
+|---|---|
+| Linux on arm64 or amd64 | The in-process run mode executes generated machine code on the host, and these are the platforms NyanCC is tested on. Objects for other targets can be written from any supported host. See [Platforms and limitations](./reference/platforms.mdx). |
+| Go 1.26 or 1.27 | `go.mod` says `go 1.26.0`. Go 1.27 is recommended: calls between [Go ABI functions](./go/go-abi.mdx) need the split prologue that Go 1.27 provides. |
+| Git | To clone both repositories. |
+| glibc and a C toolchain with development headers | The `nyancc` binary is dynamically linked against glibc, and the in-process mode binds the C library functions your program calls to it. Linking with `-o` needs a C compiler driver (`cc`). Select another driver with `-cc`. |
+
+Optional:
+
+- A cross driver such as `x86_64-linux-gnu-gcc` or `aarch64-linux-gnu-gcc` to link executables for a target other than the host. See [Cross-compiling](./guides/cross-compiling.mdx).
+- glibc's development headers (`libc6-dev` on Debian and Ubuntu) if you want to include headers NyanCC does not bundle, such as `<unistd.h>`. See [Headers and libc](./guides/headers-and-libc.mdx).
+- Clang and a macOS SDK to link macOS executables, or Clang with a Windows SDK for Windows executables. See [Platforms and limitations](./reference/platforms.mdx).
+
+## Build from source
+
+NyanCC's `go.mod` replaces `github.com/nyanjit/nyanjit` and `github.com/nyanjit/nyanjit/backend` with the directory `../nyanjit`. Clone NyanJIT first, at the revision NyanCC was tested with, and clone NyanCC next to it.
+
+<Steps>
+<Step>
+
+### Clone NyanJIT at the tested revision
+
+From an empty directory:
+
+```sh
+git clone https://github.com/nyanjit/nyanjit.git
+git -C nyanjit switch --detach 68cee6c166757a6041b65647f50ab70bb9f1b86d
+```
+
+The revision is the one named in the NyanCC `README.md`. A newer NyanJIT may not build with the NyanCC you cloned. If the README names a different revision, use that one.
+
+</Step>
+<Step>
+
+### Clone and build NyanCC
+
+```sh
+git clone https://github.com/nyanjit/nyancc.git
+cd nyancc
+go build -o nyancc ./cmd/nyancc
+```
+
+The result is a single executable named `nyancc` in the current directory. Copy it to a directory on your `PATH` if you want to run it from anywhere. `go install ./cmd/nyancc` builds it and puts it in `$(go env GOBIN)` instead.
+
+</Step>
+</Steps>
+
+NyanCC embeds its headers and its C library sources, so the binary needs no other files at run time.
+
+The default build uses cgo when a C compiler is available, and the result is dynamically linked against glibc. With `CGO_ENABLED=0`, NyanJIT supplies the Go runtime's cgo hooks itself and the binary is still dynamically linked against `libc.so.6` and `libpthread.so.0`. NyanCC also links `purego`, which has its own hooks, so a `CGO_ENABLED=0` build must select one provider with a build tag:
+
+```sh
+CGO_ENABLED=0 go build -tags=nyanjit_no_fakecgo -o nyancc ./cmd/nyancc
+```
+
+Without the tag that build fails with `duplicated definition of symbol _cgo_init`.
+
+To try changes to NyanJIT, edit the `nyanjit` checkout next to `nyancc` and rebuild. Only the pinned revision is verified to work.
+
+## Check the installation
+
+```sh
+$ nyancc --version
+nyancc 0.1.0-dev (C23 frontend, nyanjit backend)
+```
+
+`nyancc -dumpmachine` prints the host triple (for example `aarch64-linux-gnu`), and `nyancc --help` prints a summary of the modes.
+
+Compile and run a one-line program straight from standard input to check the whole path:
+
+```sh
+$ echo 'int main(void) { return 42; }' | nyancc - ; echo $?
+42
+```
+
+The repository has a small example that prints `hello, 42` in each mode:
+
+```sh
+./nyancc examples/hello/hello.c                  # run in process
+./nyancc examples/hello/hello.c -o hello && ./hello
+./nyancc -c examples/hello/hello.c -o hello.o && cc hello.o -o hello-linked && ./hello-linked
+```
+
+If you also want to check linking with your system compiler driver on your own source:
+
+```sh
+$ echo '#include <stdio.h>
+int main(void) { puts("linked"); }' > t.c
+$ nyancc -o t t.c && ./t
+linked
+```
+
+<Callout type="warn" title="Run only trusted code">
+Without `-c`, `-o` or `-E`, NyanCC compiles your program to machine code and runs it inside the `nyancc` process with that process's privileges. There is no sandbox.
+</Callout>
+
+## Use the Go packages
+
+To use the compiler as a library, import `github.com/nyanjit/nyancc` from a module that resolves NyanJIT the same way (a `replace` for `github.com/nyanjit/nyanjit` and `github.com/nyanjit/nyanjit/backend`). See [Go interoperability](./go/overview.mdx).
+
+## Troubleshooting
+
+| Symptom | Cause |
+|---|---|
+| `github.com/nyanjit/nyanjit@v0.0.0: replacement directory ../nyanjit does not exist` | NyanJIT is not cloned next to `nyancc`. Both directories must have the same parent. |
+| `link: duplicated definition of symbol _cgo_init` | A `CGO_ENABLED=0` build without `-tags=nyanjit_no_fakecgo`. |
+| `go: go.mod requires go >= 1.26.0` | Your Go is older than 1.26. Upgrade Go or let `GOTOOLCHAIN` fetch a newer one. |
+| Build errors in `nyanjit` packages | The NyanJIT checkout is not at the revision named in the README. Switch it to that revision. |
+| `nyancc: link "t" with cc: exec: "cc": executable file not found` | `-o` needs a C compiler driver. Install `gcc` or pass `-cc /path/to/driver`. |
+
+Next: [Quick start](./quick-start.mdx).

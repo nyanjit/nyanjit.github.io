@@ -1,0 +1,176 @@
+---
+title: Objects and executables
+description: Write object files with -c, link executables with -o, pass options to the linker and build freestanding programs.
+---
+
+NyanCC writes relocatable objects itself: ELF for Linux targets, Mach-O for macOS and COFF for Windows. It does not contain a linker: to make an executable it hands an object to your system C compiler driver (`cc` by default on Linux, `clang` for macOS and Windows targets). This page describes Linux; the other platforms are in [Cross-compiling](./cross-compiling.mdx#macos-and-windows-targets).
+
+## Object files
+
+`-c` compiles each input to its own object, named after the input with `.o` in the **current directory** (as gcc does):
+
+```sh
+$ nyancc -c app.c util.c
+$ ls
+app.c  app.o  util.c  util.o
+```
+
+| Command | Result |
+|---|---|
+| `nyancc -c a.c b.c` | `a.o` and `b.o` |
+| `nyancc -c a.c -o build/a.o` | `build/a.o` (a single input only) |
+| `nyancc -c a.c -o -` | the object on standard output |
+| `nyancc -c - -o x.o` | compile standard input |
+| `nyancc -c a.c b.c -o x.o` | error: `cannot specify '-o' with '-c' with multiple files` |
+
+The objects are ordinary ELF files, so any linker accepts them:
+
+```sh
+$ cc app.o util.o -o app && ./app
+49
+```
+
+Calls to library functions that the source does not define remain undefined symbols (`printf`, `malloc`, `sqrt`, ...) for the linker to resolve. A few C library pieces that NyanCC implements itself (wrappers that add the C23 conversions to the `printf` family, `<stdbit.h>`, complex math, `setjmp` and the unwind runtime) are compiled into the object **on demand** as weak symbols, so a definition in another object or library takes precedence and nothing is added when the program does not use them. See [Headers and libc](./headers-and-libc.mdx).
+
+NyanCC cannot take objects, archives or shared libraries as input. Link those with the driver yourself, or give them to `-o` through `-l`, `-L` and `-Wl,...` (below).
+
+### Unwind tables
+
+By default, every ELF object carries `.eh_frame` call frame information for the functions NyanCC generates, and linked executables get `.eh_frame_hdr`. This lets `backtrace()`, `_Unwind_Backtrace`, gdb and `perf` walk through NyanCC frames:
+
+```c title="bt.c"
+#include <execinfo.h>
+#include <stdio.h>
+
+void leaf(void) { void *b[16]; int n = backtrace(b, 16); backtrace_symbols_fd(b, n, 1); }
+void mid(void) { leaf(); }
+int main(void) { mid(); return 0; }
+```
+
+```sh
+$ nyancc -std=gnu23 -isystem /usr/include -isystem /usr/include/aarch64-linux-gnu -o bt bt.c
+$ ./bt
+./bt(+0x918)[0xc17af3910918]
+./bt(+0x984)[0xc17af3910984]
+./bt(+0x9b4)[0xc17af39109b4]
+/lib/aarch64-linux-gnu/libc.so.6(+0x284c4)[0xff012f6184c4]
+/lib/aarch64-linux-gnu/libc.so.6(__libc_start_main+0x98)[0xff012f618598]
+./bt(+0x7b0)[0xc17af39107b0]
+```
+
+(`<execinfo.h>` is a glibc header, which NyanCC does not bundle; see [Headers and libc](./headers-and-libc.mdx).)
+
+`-fno-asynchronous-unwind-tables` and `-fno-unwind-tables` leave the section out, which makes the object smaller. `-fasynchronous-unwind-tables` and `-funwind-tables` turn it on again; the last of the four options on the command line wins. NyanCC's tables are exact at every instruction, so all four spellings produce the same result. The section is never written for `-emit-go-asm`, `-emit-raw` or `-emit-syso`.
+
+This section is for ELF objects. Mach-O objects carry DWARF unwind tables, and Windows objects carry SEH records in `.pdata` and `.xdata` (`-fno-unwind-tables` leaves them out); see [Platforms and limitations](../reference/platforms.mdx).
+
+The tables do not change how `try`, cleanups, `defer` and `longjmp` behave; those use NyanCC's own records. See [Cleanup and unwinding](../language/cleanup-and-unwinding.mdx).
+
+### Dependency files
+
+`-MD` and `-MMD` write a Makefile rule while compiling, to `-MF file` or, by default, to a file in the **current directory** named after the output (or the input) with a `.d` extension. Unlike gcc, NyanCC does not put it next to `-o build/a.o`; pass `-MF build/a.d` for that. `-MT`/`-MQ` change the target and `-MP` adds phony targets. See [Preprocessing](./preprocessing.mdx#dependency-files).
+
+## Executables
+
+`-o FILE` without `-c` compiles and links an executable:
+
+```sh
+$ nyancc -o app app.c util.c
+$ ./app
+49
+```
+
+Unlike `-c`, all inputs are compiled together into a single object, so two files defining `main` conflict. NyanCC writes the object to a temporary directory next to the output file, runs the link driver on it, and renames the result into place. NyanCC refuses to overwrite one of its own inputs.
+
+The link command looks like this (for a hosted program):
+
+```text
+cc -o <image> <object> -Wl,--eh-frame-hdr <your link options> -pthread -lm [-latomic] [-ldl]
+```
+
+`-latomic` and `-ldl` are added only when the object needs them. The linker driver's own defaults supply the C runtime start-up files, so `main` is the entry point and the usual `crt1.o` initialisation runs.
+
+### Choosing the driver
+
+The driver is `cc` when the target is the host architecture. When you build for a different architecture and do not choose a driver, NyanCC looks for `x86_64-linux-gnu-gcc` or `aarch64-linux-gnu-gcc`. Use `-cc` to name another driver (a cross compiler, `clang`, a wrapper script) and `-sysroot DIR` (or `--sysroot=DIR`) to pass `--sysroot=DIR` to it:
+
+```sh
+$ nyancc -target amd64 -cc x86_64-linux-gnu-gcc -sysroot /opt/sysroots/x86_64 -o app app.c
+```
+
+If the driver cannot be run, you see:
+
+```text
+nyancc: link "m3" with /nonexistent: fork/exec /nonexistent: no such file or directory
+```
+
+### Linker options
+
+These options go to the driver in command-line order, after the object:
+
+| Option | Meaning |
+|---|---|
+| `-lNAME`, `-l NAME` | Link a library. |
+| `-LDIR`, `-L DIR` | Add a library search directory. |
+| `-Wl,a,b` | Pass `a` and `b` to the linker. |
+| `-Xlinker x` | Pass `x` to the linker. |
+| `-static`, `-pie`, `-no-pie`, `-rdynamic`, `-s` | Passed through. |
+| `-nostartfiles`, `-nodefaultlibs` | Passed through. |
+| `-cc DRIVER`, `-sysroot DIR` | Select the driver and its sysroot. |
+
+```sh
+$ nyancc -o m m.c -lm
+$ nyancc -o ms -static m.c
+$ nyancc -o m2 -Wl,-Map=m.map m.c
+```
+
+They need `-o`. With `-c`, `-E` or `-fsyntax-only` they are accepted and ignored, and in the run and `-emit-*` modes they are an error. `-shared`, `-static-pie` and `-symbolic` are rejected: NyanCC cannot produce shared libraries.
+
+`-pthread` and `-lm` are always added for hosted links, so you do not need `-lm` for libm.
+
+## Freestanding executables
+
+`-ffreestanding -nostdlib -o FILE` links a static executable that uses neither glibc nor the C runtime start-up files. You supply the entry point:
+
+```c title="fs.c"
+#include <string.h>
+
+long __nyancc_syscall(long, long, long, long, long, long);
+
+#if defined(__aarch64__)
+#define SYS_write 64
+#else
+#define SYS_write 1
+#endif
+
+int _start(int argc, char **argv) {
+    const char msg[] = "hello, freestanding\n";
+    __nyancc_syscall(SYS_write, 1, (long)msg, (long)strlen(msg), 0, 0);
+    return argc;
+}
+```
+
+```sh
+$ nyancc -ffreestanding -nostdlib -o fs fs.c
+$ ./fs a b; echo "status=$?"
+hello, freestanding
+status=3
+```
+
+- Define `_start(void)` or `_start(int, char **)`, returning `int` or `void`. An `int` result becomes the exit status and `void` exits with 0. `main` alone is not enough: the link fails with `freestanding executable requires an external definition of _start`.
+- NyanCC sets up the initial thread's thread-local storage before it calls `_start`, so `_Thread_local` works.
+- `__nyancc_syscall(number, a1, ..., a5)` issues a Linux system call. Use the numbers for the target architecture.
+- The freestanding headers work (`<stddef.h>`, `<stdint.h>`, `<stdbool.h>`, `<stdarg.h>`, `<limits.h>`, `<float.h>`, `<stdbit.h>`, `<stdckdint.h>`, `<iso646.h>`, `<stdalign.h>`, `<stdnoreturn.h>`), and so do the functions of `<string.h>`, which are compiled from NyanCC's bundled library. Nothing is imported from libc.
+- The driver is still needed to link. For `-nostdlib` NyanCC passes `-nostdlib -static -no-pie` and sets the entry symbol. If the generated code calls a compiler runtime routine (a `long double` conversion on arm64, for example), `-lgcc` is added.
+- `-nostdlib` with `-c` is accepted and ignored: an object has no start-up glue, so use `-o`.
+
+The same program also runs in process with `nyancc -ffreestanding fs.c -- a b` (the driver calls `_start`).
+
+## Preprocess only, syntax check only
+
+`-fsyntax-only` compiles fully and throws the object away (there is no cheaper check). It gives the same diagnostics and exit status as `-c` and writes nothing. `-E` stops after preprocessing; see [Preprocessing](./preprocessing.mdx).
+
+## Other target outputs
+
+- Objects for other architectures: [Cross-compiling](./cross-compiling.mdx).
+- `-emit-object`, which writes a single object for all inputs to standard output, and the Go-oriented modes `-emit-go-asm`, `-emit-go-decl`, `-emit-go-layout` and `-emit-syso`: [Go interoperability](../go/overview.mdx).

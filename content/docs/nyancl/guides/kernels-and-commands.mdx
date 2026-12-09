@@ -1,0 +1,158 @@
+---
+title: Kernels and commands
+description: Choose a launch mode, write a kernel with a grid and masks, and fill in the fields of a cl.Command.
+---
+
+A **kernel** is source text. A **command** pairs a kernel with the buffers it uses and says how much work to run. This guide covers the three launch modes, how a grid and masks cover your data, and what a `cl.Command` accepts. The [kernel language reference](../reference/kernel-language.mdx) lists the syntax and builtins.
+
+## Choose a launch mode
+
+| Your data | Command fields | CLI | How much work runs |
+|---|---|---|---|
+| Unsigned 32-bit integers | `Kernel.Source`, `Count`, `Uint` | `-n 9` and a JSON object of arrays | The block width in the kernel and `Count` decide how many programs run. |
+| FP32 matrices | `Kernel` (source, grid, constants) and `Rows` | `-fp32` and a launch object | `Kernel.Grid` gives one or two program counts. |
+| Packed or mixed-precision tensors | `Kernel` and `Tensors` | `-tensors` and a launch object | The same grid convention as FP32. |
+
+Set exactly one binding representation in a command. A nil map leaves a mode unselected, so use an empty, non-nil map to select a mode for a kernel that has no bindings.
+
+`cl.Command` has two more forms, `Graph` or `Stateful`, and `Loop`. They are covered in [Prepared plans](./prepared-plans.mdx) and [Resident loops](./resident-loops.mdx).
+
+## Programs, blocks and masks
+
+A kernel describes the work of one **program**. The launch runs many programs, and each program handles a **block** of positions. A program asks for its position with `__program_id(axis)` and builds a vector of consecutive indices with `__range(start, end)`.
+
+The number of elements rarely divides evenly into blocks, so the last block is partial. A **mask** marks which lanes are real. A masked load returns a fill value for inactive lanes without reading memory, and a masked store writes only the active lanes:
+
+```c
+(__kernel {
+    auto i = __program_id(0) * 8 + __range(0, 8);
+    auto live = i < n;
+    auto x = __load(A, i, .mask = live, .fill = 0u);
+    __store(C, i, x + 7u, live);
+})
+```
+
+Guard memory at the load or store. Wrapping an invalid load in `__select` still evaluates the load.
+
+## Unsigned integer kernels
+
+An unsigned launch takes a `Count` and a map of `[]uint32` slices. Use `Count` as the bound; the kernel refers to it as `n`.
+
+```go
+err = session.Execute(ctx, cl.Command{
+    Kernel: cl.Kernel{Source: source},
+    Count:  5,
+    Uint:   map[string][]uint32{"A": a, "B": b, "C": out},
+})
+```
+
+Rules:
+
+- `Grid` and `Constants` must be empty. A uint command takes `Count` alone.
+- Bind every buffer the kernel names, even for zero elements. Only the first `Count` elements of each are used.
+- Input slices may overlap each other. The output range must not overlap any input.
+- Within a kernel, all loads must use the same index and guard. The block width for `__range` is a literal from 1 to 65,536.
+- A block reduction (`__sum`, `__prod`, `__min`, `__max`, `__any`, `__all`) turns each block into one value. Store it by program ID, and allocate at least `ceil(n / width)` output elements.
+
+For example, this kernel writes one sum per eight inputs:
+
+```c
+(__kernel {
+    auto i = __program_id(0) * 8 + __range(0, 8);
+    auto live = i < n;
+    auto x = __load(A, i, .mask = live, .fill = 0u);
+    auto total = __sum(x, .mask = live);
+    __store(C, __program_id(0), total);
+})
+```
+
+With `A = [1..9]` and `n = 9` it produces `C = [36, 9]`. The second block has only one live lane.
+
+### The work-item form
+
+A uint launch also accepts a single bounded work-item kernel in the OpenCL C style. Unqualified buffer parameters imply global storage:
+
+```c
+__kernel void add(const uint *A, const uint *B, uint *C, uint n) {
+    size_t i = get_global_id(0);
+    if (i < n) C[i] = A[i] + B[i];
+}
+```
+
+The accepted pattern is narrow: a declaration of the index from `get_global_id(0)`, a guard against the bound, and a single assignment. The scalar bound comes from `Command.Count`. Use the `(__kernel { ... })` form for anything else.
+
+## FP32 kernels
+
+An FP32 launch uses `Command.Rows`, a map of rectangular `[][]float32` buffers, plus a grid and integer constants:
+
+```go
+err = session.Execute(ctx, cl.Command{
+    Kernel: cl.Kernel{
+        Source:    source,
+        Grid:      []int{2},
+        Constants: map[string]int{"width": 4, "N": 3},
+    },
+    Rows: map[string][][]float32{"X": input, "Y": output},
+})
+```
+
+- `Grid` has one or two entries, the number of programs along each axis. It counts programs, not threads.
+- `Constants` are named non-negative integers that the kernel can read. Use `__specialize(x)` where the kernel needs a compile-time constant, such as a block width.
+- Buffers are rectangular: every row has the same length. Each row is its own slice, so rows need not be contiguous in memory.
+
+Here is the row softmax from the Go tests. The masked load fills inactive lanes with negative infinity, so they never win the maximum:
+
+```c
+(__kernel {
+    auto W = __specialize(width);
+    auto r = __program_id(0);
+    auto c = __range(0, W);
+    auto live = c < N;
+    auto pos = __at(r, c);
+    auto x = __load(X, pos, live, -INFINITY);
+    auto e = exp(x - __max(x));
+    __store(Y, pos, e / __sum(e), live);
+})
+```
+
+With rows `[-1000, -1000, -1000]` and `[0, 1, 2]`, the output is `[0.333 0.333 0.333]` and `[0.090 0.245 0.665]`.
+
+A load mask alone does not remove the filled values from later arithmetic. Pass the mask to the reduction too, or choose a fill that cannot change the result, as above.
+
+## Tensor kernels
+
+`Command.Tensors` takes a map of `cl.Tensor` values. A tensor has a `Format`, a one- or two-dimensional `Shape` and a `Data` byte slice in little-endian row-major order, with `Scales` and `GlobalScale` for block-scaled formats:
+
+```go
+type Tensor struct {
+    Format      string
+    Shape       []int
+    Data        []byte
+    Scales      []byte
+    Axis        int
+    GlobalScale float32
+}
+```
+
+The same kernel can bind different formats on successive calls. See [Typed storage](./typed-storage.mdx) for the formats and their scale layouts.
+
+## Ownership and failure
+
+- Every call is synchronous. The command borrows your slices until it returns, so do not modify them from another goroutine.
+- A failed launch leaves your outputs unpublished. Results are staged and copied back only after the launch, synchronization and cleanup succeed.
+- Cancelling the context stops a pending launch, but native execution that has already started cannot be interrupted.
+- A zero-size grid still validates every binding and performs no writes.
+- Compiled code is cached across calls in the process.
+
+## Command fields at a glance
+
+| Fields | `Execute` | `Prepare` and later runs |
+|---|---|---|
+| `Kernel.Source`, `Count`, `Uint` | Runs the first `Count` values. | Captures the slice headers. Call `Run(ctx, nil)`. |
+| `Kernel`, `Rows` | Runs rectangular FP32 rows. | Captures the row headers. Call `Run(ctx, nil)`. |
+| `Kernel`, `Tensors` | Runs packed tensor bindings. | Snapshots bindings that have non-nil `Data`. `Run` takes the dynamic ones. |
+| `Graph` | Takes endpoint `Tensors`. | Omit `Tensors`. `Run` takes the endpoints. |
+| `Stateful` | Takes endpoint `Tensors` for one invocation from `Initial`. | Omit `Tensors`. State persists between runs. |
+| `Loop` | Runs a resident loop and publishes at the end. | Binds the state and sample slices. `Run(ctx, nil)` advances them. |
+
+A command that mixes representations, or that sets `Count` without `Uint`, is rejected as ambiguous.

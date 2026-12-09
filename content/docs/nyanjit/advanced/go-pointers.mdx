@@ -1,0 +1,105 @@
+---
+title: Storing Go pointers
+description: How generated code stores Go pointers into the heap safely, and how it interacts with the garbage collector.
+---
+
+Generated code may keep Go pointers in Go heap memory only through `StorePointer(address, pointer)`. It stores a 64-bit Go pointer, or nil, with Go's write barrier, as compiled Go code does: while the garbage collector is marking, it first records the new pointer and the old value of `*address` in the runtime's write-barrier buffer.
+
+`Store64` and the other stores emit no barrier. A Go pointer they move between heap objects can be lost by a concurrent mark and freed while it is still reachable. Use them for numbers and for pointers into memory the collector does not manage, never to store a Go heap pointer.
+
+```go
+b := nyanjit.NewBuilder()
+dst := b.ParamWord(abi.Word{Kind: abi.WordPointer, Bits: abi.NativeWidth})
+p := b.ParamWord(abi.Word{Kind: abi.WordPointer, Bits: abi.NativeWidth})
+b.StorePointer(dst, p) // *dst = p, with the write barrier
+b.Return(b.ConstNative(0))
+program, err := b.Finish()
+if err != nil {
+	return err
+}
+
+code, err := nyanjit.Compile(program, compile.TargetSpec{}, compile.Func{
+	ABI:   abi.Go,
+	Stack: compile.StackPolicy{Practice: abi.StackPlatform, BytesAvailable: 240},
+})
+if err != nil {
+	return err
+}
+defer code.Close()
+
+type node struct {
+	next *node
+	v    int
+}
+var store func(dst **node, p *node) uintptr
+if err := code.Func(&store); err != nil {
+	return err
+}
+var head *node
+store(&head, &node{v: 7})
+runtime.GC()
+fmt.Println(head.v) // 7
+```
+
+Build and run it with the tag described below:
+
+```sh
+go run -tags nyanjit_go_write_barrier .
+```
+
+## Requirements
+
+**Build tag.** Lowering `StorePointer` exists only in builds with `-tags nyanjit_go_write_barrier`, on linux/amd64 and linux/arm64, without `nyanjit_no_goregister`, and only with Go releases whose barrier protocol NyanJIT has verified: currently Go 1.26 and 1.27. Everywhere else, `compile.Lower` and Streams return an error that wraps `compile.ErrUnsupported` and names the tag:
+
+```text
+OpStorePointer needs a build with the nyanjit_go_write_barrier tag on linux/amd64
+or linux/arm64 with a verified Go release (1.26 or 1.27) and goregister: nyanjit: unsupported
+```
+
+The Builders and IR validation accept the operation in every build, so you can build and seal programs in every build. Only lowering needs the tag.
+
+**Where it is allowed.**
+
+- Go-ABI functions (`abi.Go`) of `ContextNative`, entered through `Code.LeafFunc` or `Code.Func`.
+- Go-ABI functions of `ContextGoManaged`, with a platform stack.
+- Both tiers, and `compile.Emitter` fragments. The baseline engine and the SSA pipeline both lower it.
+
+The C ABI, `ContextForeign` and `ContextExternal` return `ErrUnsupported`.
+
+**Alignment.** The address is an 8-byte aligned native address.
+
+**Stack-area addresses.** Passing the address of a stack area, or a value derived from one, as the address or value of a `StorePointer` is an invalid function in every context (`ErrInvalidFunction`). Stack areas hold pointer-free data.
+
+## Cost
+
+The fast path loads the `runtime.writeBarrier` flag, branches on it and stores. While the collector is marking, an out-of-line path saves the registers the runtime may clobber, calls `runtime.gcWriteBarrier2`, fills the buffer slots and restores the registers. A function that uses `StorePointer` has a frame.
+
+A `ContextNative` function has no stack check, so its stack (`StackBytes` plus `CallStackBytes` in the report) is limited to 464 bytes on arm64 and 576 on amd64, so that the runtime's barrier frames fit in Go's nosplit stack allowance. `Lower` returns a `*compile.LimitError` of kind `LimitFrameBytes` above that. A `ContextGoManaged` function's split prologue leaves that allowance below its frame, so no such limit applies to it.
+
+## Composite values
+
+- A Go interface is two pointer words. Store both with `StorePointer`, the type word too, because types built with `reflect` live in the garbage-collected heap.
+- A string or slice header barriers only its data pointer. Its length and capacity are plain `Store64`s.
+- A pointer a Go call returns stays in registers: lowering rejects one that is live across another call, stored without `StorePointer`, passed to C, or returned or passed at a word that is not a `WordPointer`. See [Calling Go](../builder/calling-go.mdx).
+
+## The Go runtime contract
+
+Whether the collector can run while generated code executes decides how the write barrier behaves.
+
+**Code without safe points.** Code entered through `LeafFunc` or `Func` that makes no `CallGo` and is not `ContextGoManaged` contains no garbage-collection safe point:
+
+- the goroutine is not asynchronously preempted;
+- its stack is not scanned or moved while the code runs; and
+- `runtime.writeBarrier` does not change.
+
+A `CallGo` ends this guarantee. It also means a long call-free loop in such code blocks the collector and any other goroutine that needs the thread. Bound the work, or use an [async-safe scope](./unwinding.mdx#async-safe-scopes) in a Go-managed function.
+
+**Async-safe scopes.** A `ContextGoManaged` function is registered with every PC unsafe for asynchronous preemption, unless its program marks scopes async-safe (`Enter(builder.AsyncSafe)`, `ir.ScopeExit.AsyncSafe`). In those scopes the runtime may stop it as it stops compiled Go code: it runs other goroutines and the collector, and the write-barrier flag may change. It neither moves nor shrinks the stack there, so stack-area addresses stay valid. It scans the frame and the registers conservatively, so the frame needs no pointer maps. Async-safe scopes take effect on Go 1.26 and 1.27; on other releases the mark is ignored and the code is unpreemptible.
+
+All of this rests on the Go runtime's behavior as verified for the supported releases, not on a promise in the Go specification. The runtime preempts asynchronously only at PCs with function metadata that marks them safe; generated code other than a Go-managed function's has no stack check; an asynchronous stop never copies the stack; and the write-barrier flag changes only with the world stopped.
+
+## See also
+
+- [IR reference: pointer stores](../reference/ir/runtime-operations.mdx#pointer-stores).
+- [Calling Go from generated code](../builder/calling-go.mdx) for managed frames.
+- [Safety](../reference/safety.mdx) for the trust model.

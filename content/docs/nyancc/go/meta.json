@@ -1,0 +1,11 @@
+{
+  "title": "Go interoperability",
+  "pages": [
+    "overview",
+    "go-assembly",
+    "syso",
+    "go-abi",
+    "goroutines",
+    "frontend-library"
+  ]
+}

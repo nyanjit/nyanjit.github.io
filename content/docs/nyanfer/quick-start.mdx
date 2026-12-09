@@ -1,0 +1,86 @@
+---
+title: Quick start
+description: Run SmolLM2 from token IDs, then generate text with Gemma 4 or Nemotron, and see prefix reuse in action.
+---
+
+This page assumes you built `nyanfer` ([Installation](./installation.mdx)) and have at least one checkpoint on disk. The smallest is SmolLM2-135M.
+
+## Run SmolLM2 from token IDs
+
+SmolLM2 has no tokenizer in Nyanfer, so you pass token IDs with `-prompt`. The checkpoint directory must hold `config.json` and an unsharded BF16 `model.safetensors`.
+
+```sh
+export NYANFER_MODEL=/path/to/SmolLM2-135M
+./nyanfer -prompt 0,1,42,1234 -generate 6
+```
+
+Each generated token prints on its own line with its ID and logit:
+
+```text
+token=104 logit=...
+token=198 logit=...
+```
+
+With greedy decoding this prompt produces the IDs 104, 198, 198, 504, 2229 and 619. The logits are floating-point values and depend a little on your CPU.
+
+## Generate text with Gemma 4 or Nemotron
+
+Gemma 4 and Nemotron read `tokenizer.json` from the checkpoint directory, so you can pass text:
+
+```sh
+./nyanfer -model /path/to/gemma-4-E4B-it -text 'What is 2 + 2?' -generate 16
+./nyanfer -model /path/to/nemotron-nano-9b-v2 -text 'The meeting was rescheduled for Thursday afternoon.' -generate 16
+```
+
+`-text` means different things per model. For Gemma 4 it is one user turn, wrapped in the model's chat format. For Nemotron it is a prefix that the model continues, with a beginning-of-sequence token in front. Output stops at the model's end tokens or after `-generate` tokens.
+
+To replay exact token IDs instead, use `-prompt`. The output then prints `token=<id> logit=<value>` for each step, which is how the [verification tests](./guides/verification.mdx) compare runs.
+
+<Callout type="info">
+Exactly one of `-text` and `-prompt` is required for Gemma 4, Nemotron and Qwen4. SmolLM2 accepts only `-prompt`.
+</Callout>
+
+## Share a prefix between requests
+
+SmolLM2 can reuse the KV cache of an earlier prompt. Give several `-prompt` flags to one process, and prompts that share a full 64-token block start from the cached block:
+
+```sh
+prefix=$(seq -s, 0 63)
+./nyanfer -kv-blocks 2 -prompt "$prefix,64" -prompt "$prefix,65" -generate 2
+```
+
+With more than one prompt, each request first prints a status line. The second one reports `cached_tokens=64`:
+
+```text
+prompt=65 cached_tokens=0 kv_blocks=...
+...
+prompt=65 cached_tokens=64 kv_blocks=...
+```
+
+See [KV cache and prefix reuse](./guides/kv-cache.mdx) for how the cache works and which flags control it.
+
+## Use CUDA
+
+With a CUDA build and an NVIDIA GPU, add `-cuda` for Nemotron or Qwen4:
+
+```sh
+export LD_LIBRARY_PATH="/usr/local/cuda/lib64:${LD_LIBRARY_PATH}"
+go run -tags cuda ./cmd/nyanfer -cuda -model /path/to/nemotron-nano-9b-v2 \
+  -text 'The meeting was rescheduled for Thursday afternoon.' -generate 3
+```
+
+Press Ctrl-C to cancel a run. Nyanfer waits for cleanup and exits with status 130. See [CUDA and ROCm](./guides/cuda-and-rocm.mdx).
+
+## Next steps
+
+<Cards>
+  <Card title="Supported models" href="/nyanfer/models/overview">
+    What each checkpoint needs.
+  </Card>
+  <Card title="CLI reference" href="/nyanfer/reference/cli">
+    Every flag and its restrictions.
+  </Card>
+  <Card title="Verification" href="/nyanfer/guides/verification">
+    Check your build against reference outputs.
+  </Card>
+</Cards>

@@ -1,0 +1,140 @@
+---
+title: Calling Go code
+description: Call Go functions from generated code, with managed frames that the Go runtime can grow, scan and unwind.
+---
+
+Generated code can call Go functions directly. The call is a real Go call: the callee may grow the stack, allocate, run the garbage collector, block and panic. To make that safe, the generated function is compiled as a **Go-managed** function whose frame NyanJIT registers with the Go runtime when it is bound.
+
+## A first example
+
+```go
+//go:noinline
+func square(x uint64) uint64 { return x * x }
+
+func main() {
+	b := nyanjit.NewBuilder()
+	x := b.Param()
+	target := b.ConstNative(uint64(reflect.ValueOf(square).Pointer()))
+	b.Return(b.Add(b.CallGo(target, x), b.Const(1)))
+	program, err := b.Finish()
+	if err != nil { log.Fatal(err) }
+
+	code, err := nyanjit.Compile(program, compile.TargetSpec{}, compile.Func{
+		ABI:               abi.Go,
+		Context:           compile.ContextGoManaged,
+		AssumePointerFree: true,
+		Stack:             compile.StackPolicy{Practice: abi.StackPlatform, BytesAvailable: 240},
+	})
+	if err != nil { log.Fatal(err) }
+	defer code.Close()
+
+	var f func(uint64) uint64
+	if err := code.Func(&f); err != nil { log.Fatal(err) }
+	fmt.Println(f(6)) // 37
+}
+```
+
+Three settings make the function Go-managed:
+
+| Setting | Why |
+| --- | --- |
+| `Context: compile.ContextGoManaged` | The function is entered from a Go call chain and may call Go functions directly. |
+| `AssumePointerFree: true` | Generated frames have empty pointer maps, so every value they hold must be pointer-free or kept alive by you. You are asserting this. |
+| `Stack` with `abi.StackPlatform` | Outbound calls need a stack frame. `BytesAvailable` bounds it. |
+
+You can call the result with `Code.Func`, `Code.Call` or `Code.CallPair`. See [Calling generated code from Go](../calling-from-go.mdx).
+
+## CallGo
+
+`CallGo(target, args...)` emits a call to a compatible Go function with scalar arguments and one integer result. Arguments are unsigned integers of at most 64 bits.
+
+The callee must be a fixed, closure-free Go function entry. Supply its address as a constant, or as a [symbol](./values.mdx#symbols) bound when the code is bound:
+
+```go
+// Constant: known when the program is built.
+target := b.ConstNative(uint64(reflect.ValueOf(square).Pointer()))
+
+// Symbol: supplied at Bind, so the template can be reused.
+target := b.CastNative(b.Symbol("square"))
+// ...
+code, err := template.Bind(execution.Symbols{
+	"square": uint64(reflect.ValueOf(square).Pointer()),
+})
+```
+
+Closures and interface methods are outside this contract. Bind validates that the target is a real Go function entry.
+
+## Calls with several words
+
+`Call(abi.Go, target, sig, args...)` calls a Go function with any words described by an `abi.Signature`, including several results, and returns one `Value` per result word. For example, a Go function that returns `(int64, error)` has an interface result of two pointer words:
+
+```go
+//go:noinline
+func parse(x int64) (int64, error) {
+	if x < 0 {
+		return 0, errors.New("negative")
+	}
+	return x * 2, nil
+}
+
+i64 := abi.Word{Kind: abi.WordSigned, Bits: 64}
+ptr := abi.Word{Kind: abi.WordPointer, Bits: abi.NativeWidth}
+
+b := nyanjit.NewBuilder()
+x := b.ParamWord(i64)
+b.Results(i64, ptr, ptr)
+results := b.Call(abi.Go, b.ConstNative(uint64(reflect.ValueOf(parse).Pointer())),
+	abi.Signature{Params: []abi.Word{i64}, Results: []abi.Word{i64, ptr, ptr}}, x)
+b.Return(results...)
+// compile as Go-managed, then:
+var f func(int64) (int64, error)
+code.Func(&f)
+f(21) // 42, nil
+f(-1) // 0, error "negative"
+```
+
+- Strings, slices, interfaces and structs are their words in Go's register order. `execution.WordsOf(reflect.Type)` computes them: a string is a pointer and a length, a slice a pointer and two lengths, an interface two pointers, a struct its fields.
+- Result values take Go's result registers: integer and pointer words from the first integer one, floating point words from the first floating point one (on 386, its ABI0 stack slots).
+- Calls with several results, and `Func` signatures that return several words, are verified for Go 1.26 and 1.27.
+- A Go pointer that a Go call returns stays in registers. Lowering rejects one that is live across another call, stored without `StorePointer`, passed to C, or returned or passed at a word that is not a `WordPointer`. See [Go pointers](../advanced/go-pointers.mdx).
+
+## Managed frames
+
+Every Go-managed function begins with Go's split prologue, as a compiled Go function does. It compares its frame with the goroutine's stack guard and, when the stack is too small, saves its register arguments in the caller's spill area, calls the runtime to grow the stack and starts again.
+
+- A frame therefore has no size limit of its own beyond `StackPolicy.BytesAvailable`, the 4,096 spill words and a 1 MiB sanity bound. A goroutine runs out of stack only with the runtime's ordinary "goroutine stack exceeds" fatal error.
+- The check costs two to four instructions per call. The slow path is out of line.
+- A bound, Go-ABI, Go-managed `Code` is itself a valid `CallGo` target. Bind the callee first and pass its `EntryAddress` as a symbol. `Bind` rejects a generated target whose entry signature differs from the call's in any word, kinds and widths included, or whose `WordPointer` parameter is live across a call.
+- A caller's `Code` keeps a share of its generated callees' finalizers, transitively. Closing a callee does not release resources that an open caller can still reach through any chain of calls.
+- The split prologue is verified for Go 1.26 and 1.27. Built with another Go release, or with `-tags nyanjit_no_split_prologue`, Go-managed functions keep their earlier behavior: no stack check, frames within 640 bytes (240 on 386), and no generated `CallGo` targets or `BindGroup`.
+
+### Recursion and mutual calls
+
+To let generated functions call themselves or each other, bind them together with `execution.BindGroup`. Each member's symbols resolve first to the members' entries by `Member.Name`. The group is one mapping and one runtime registration, and it returns one `Code` per member:
+
+```go
+// even calls b.Symbol("odd"), odd calls b.Symbol("even"); both are
+// ContextGoManaged templates.
+codes, err := execution.BindGroup([]execution.Member{
+	{Name: "even", Template: even},
+	{Name: "odd", Template: odd},
+}, nil)
+```
+
+With `even(0) = 1`, `odd(0) = 0`, and each other case calling the opposite function with `n - 1`, `even(10)` returns `1` and `even(7)` returns `0`. Members must be Go-managed templates for this process.
+
+### Async-safe loops
+
+Generated frames register no pointer maps, so by default the Go runtime treats every point inside generated code as unsafe for asynchronous preemption. A long loop that makes no calls then cannot be preempted. Mark such a loop's scope with `Enter(builder.AsyncSafe)` and the runtime may preempt inside it. The mark is honored only for Go-managed functions on Go 1.26 and 1.27, and ignored elsewhere, where the code stays unpreemptible. See [Async-safe scopes](./scopes.mdx#async-safe-scopes).
+
+## Other contexts
+
+`ContextExternal` units with `ABI: abi.Go` may also contain Go calls, but their templates register no frame with this process's Go runtime. Running those bytes needs an environment that provides a compatible Go ABI and runtime integration. For Go calls in this process, use `ContextGoManaged` and `Bind`. Mapping an external unit's bytes into this process by a raw path (for example `execution.NewCode` without a registrar) does not register the frame, and turning off asynchronous preemption does not make it safe: a garbage collection or stack growth in the callee unwinds through the unregistered caller and aborts the process.
+
+To call C from a Go-managed function, use `CallC`, which goes through the runtime gateway. See [FFI and system calls](./ffi.mdx).
+
+Targets, lifetimes and what a callee may do are part of the [trust model](../reference/safety.mdx). A complete managed-call program is [snake_termbox](../examples.mdx#snake_termbox).
+
+## Next
+
+[FFI and system calls](./ffi.mdx) covers C calls, system calls and call signatures.

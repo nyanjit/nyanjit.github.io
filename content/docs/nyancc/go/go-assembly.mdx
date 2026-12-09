@@ -1,0 +1,219 @@
+---
+title: Go assembly
+description: Generate a Go package from C with -emit-go-asm and -emit-go-decl, call it without cgo, and check shared struct layouts with -emit-go-layout.
+---
+
+`nyancc -emit-go-asm` and `-emit-go-decl` turn C functions into a Go package that builds with the plain Go toolchain: no cgo, no C compiler, no `.syso` files. You run NyanCC when you change the C code and commit the generated files.
+
+## A worked example
+
+The C source marks the functions that Go calls with `extern "Go"`. Start the names with a capital letter if you want them exported from the Go package.
+
+```c title="geom.c"
+#include <math.h>
+#include <stdint.h>
+
+static double square(double v) { return v * v; }
+
+extern "Go" double Distance(double x1, double y1, double x2, double y2) {
+    return sqrt(square(x2 - x1) + square(y2 - y1));
+}
+
+extern "Go" int64_t SumTo(int64_t n) {
+    int64_t s = 0;
+    for (int64_t i = 1; i <= n; i++)
+        s += i;
+    return s;
+}
+
+extern "Go" uint32_t Checksum(const uint8_t *data, uintptr_t n) {
+    uint32_t h = 2166136261u;
+    for (uintptr_t i = 0; i < n; i++)
+        h = (h ^ data[i]) * 16777619u;
+    return h;
+}
+```
+
+Generate the declarations and the assembly for each architecture you ship. The argument after the option is the Go package name:
+
+```sh
+mkdir -p mathc
+for arch in arm64 amd64; do
+    nyancc -target $arch -emit-go-decl mathc geom.c > mathc/mathc_$arch.go
+    nyancc -target $arch -emit-go-asm  mathc geom.c > mathc/mathc_$arch.s
+done
+```
+
+Name the files with the architecture suffix as above. Go then selects them by `GOARCH`, and a package that has entries for both architectures builds on either. `-target 386` works the same way, but C types follow the 32-bit ABI (`uintptr_t` and `size_t` are 32 bits, so the declaration of `Checksum` above would take `uint32`).
+
+The declaration file defines `Distance`, `SumTo` and `Checksum` with Go types:
+
+```go
+func SumTo(a0 int64) int64
+func Distance(a0 float64, a1 float64, a2 float64, a3 float64) float64
+func Checksum(a0 uintptr, a1 uint64) uint32
+```
+
+Use the package like any other:
+
+```go title="main.go"
+package main
+
+import (
+    "fmt"
+    "unsafe"
+
+    "example.com/proj/mathc"
+)
+
+func main() {
+    fmt.Println(mathc.Distance(0, 0, 3, 4))
+    fmt.Println(mathc.SumTo(100))
+    data := []byte("hello")
+    fmt.Printf("%#x\n", mathc.Checksum(uintptr(unsafe.Pointer(&data[0])), uint64(len(data))))
+}
+```
+
+```sh
+CGO_ENABLED=0 go run .
+```
+
+```text
+5
+5050
+0x4f9f2cab
+```
+
+`Distance` calls `sqrt` from the C library, so this package uses the native path described below, and its generated declarations import `github.com/ebitengine/purego`. Add that module to your `go.mod` (`go get github.com/ebitengine/purego`). A package whose entries are all leaf functions has no dependencies at all.
+
+## Two kinds of entry
+
+NyanCC compiles each entry in one of two ways, chosen for the whole package.
+
+**Direct (leaf) entries.** If every entry is a leaf (no calls, no stack frame, no native library), the body is emitted as machine code inside a Go assembly function that follows Go's register ABI. Static helpers such as `square` above are inlined. A call from Go is as cheap as a call to any assembly function.
+
+```c
+extern "Go" long SumTo(long n) {
+    long s = 0;
+    for (long i = 1; i <= n; i++)
+        s += i;
+    return s;
+}
+```
+
+```text
+package leaf
+
+func SumTo(a0 int64) (ret int64)
+```
+
+A direct entry takes at most six parameters on amd64 and eight on arm64 and 386. It runs on the goroutine stack with a fixed frame, so it cannot grow the stack and the Go scheduler cannot preempt it: do not put an unbounded loop in one.
+
+**Native entries.** If any entry needs native calls (C library functions, such as `sqrt` above, `printf` or `malloc`), stack arguments, structures by value, complex or bit-precise values, or variadic arguments, the package instead enters the C-ABI code on the native stack through `purego`. This is what `Distance` does. It still builds with `CGO_ENABLED=0`. Libraries that the C code needs (`libm.so.6`, and `libatomic` for wide atomics) are opened with `dlopen` when the package initializes.
+
+Native entries also support:
+
+- Structures and unions by value, complex floating values and `_BitInt` values, in fixed and variadic signatures. The declaration file contains generated carrier types (`NyanccStruct0`) with compile-time layout assertions. Unions, records with bit-fields and anonymous members are opaque `[N]byte` carriers.
+- `long double` as `[16]byte` in the target's native format (x87 extended precision on amd64, IEEE binary128 on arm64) and `_Complex long double` as `[32]byte`. On 386 they are `[12]byte` and `[24]byte` (x87 extended precision).
+- Variadic functions, as a Go `...any` tail. Arguments use C's default promotions.
+- Static data shared between all entries of the package, thread-local objects (glibc's pthread storage; call `runtime.LockOSThread` for calls that must see the same C thread state), recursion on the native thread stack, and calls from package-level variable initializers.
+
+### Type mapping
+
+| C | Go |
+|---|---|
+| `int8_t`, `int16_t`, `int32_t`, `int64_t` | `int8`, `int16`, `int32`, `int64` |
+| `uint8_t`, ..., `uint64_t` | `uint8`, ..., `uint64` |
+| `int`, `long`, `long long`, `size_t` | the integer of the target's width and signedness (`int32`, `int64`, `int64`, `uint64` on amd64 and arm64; `int32`, `int32`, `int64`, `uint32` on 386) |
+| `char` | `uint8` on arm64, `int8` on amd64 (the target's plain `char`) |
+| `bool` | `bool` |
+| `float`, `double` | `float32`, `float64` |
+| any pointer | `uintptr` |
+| `_Complex float`, `_Complex double` | `complex64`, `complex128` |
+| `struct`, `union` by value | a generated `NyanccStructN` type |
+
+Entries cannot return or take Go strings, slices or other Go types.
+
+## Pointers and memory
+
+Pointers cross as `uintptr`. The Go garbage collector does not track them: keep the storage alive and stable across the call, pin Go heap objects, and never pass the address of a Go stack variable. C code must not keep a Go pointer in a place that needs a write barrier. See [the overview](./overview.mdx#rules-for-go-pointers).
+
+## What else works and what does not
+
+- Several C files: pass them all to both commands. They are linked together, `static` functions and objects keep their translation unit scope, and an `extern "Go"` prototype in one file marks a definition in another.
+- Hosted units can call the Linux C library functions that the bundled headers declare. Any other external symbol needs a system-linked object or a [`.syso` package](./syso.mdx).
+- `atexit` and `at_quick_exit` handlers are supported through a small bundled library.
+- Not supported: `[[nyancc::go_abi]]` functions, `<nyancc/go.h>`, `getcontext` and the other context functions (the Go runtime owns and moves goroutine stacks). `setjmp` works: the function gets a C-ABI body run on the system stack. [Clean-ups and `try`](../language/cleanup-and-unwinding.mdx) work inside the C code.
+- Output is deterministic: the same input gives the same bytes.
+- Only Linux, on amd64, arm64 and 386. Go assembly for any other target is an error (`Go assembly generation supports amd64, arm64 and 386 only`). Check a 386 package with `GOARCH=386`; the Go toolchain builds it without cgo like the others.
+- There is no `.eh_frame` in this output: the Go runtime unwinds Go assembly with its own tables.
+- Direct entries run on the goroutine stack and cannot be preempted.
+
+If the package has no `extern "Go"` definition, NyanCC stops with `Go assembly requires at least one entry function`. Generate `-emit-go-decl` and `-emit-go-asm` from the same inputs and options: they are two halves of one package.
+
+## Checking struct layouts
+
+When a Go type and a C structure must have the same layout (you read C-owned memory through a Go struct, or exchange records in a buffer), a mismatch is silent memory corruption. `-emit-go-layout` writes a Go file whose compile-time assertions fail `go build` when the hand-written Go type differs from the C record in size, alignment or any field offset.
+
+```c title="header.h"
+#include <stdint.h>
+
+struct header {
+    uint8_t  kind;
+    uint32_t length;
+    uint64_t id;
+    double   ratio;
+};
+typedef struct { int16_t x, y; } point;
+```
+
+```go title="wire/types.go"
+package wire
+
+type Header struct {
+    Kind   uint8
+    Length uint32
+    ID     uint64
+    Ratio  float64
+}
+
+type Point struct{ X, Y int16 }
+```
+
+```sh
+nyancc -emit-go-layout wire \
+    -layout Header='struct header,id=ID' \
+    -layout Point='point' \
+    -layout-c layout_check.h \
+    header.h > wire/layout_check.go
+```
+
+`-layout GoType=ctype[,cmember=GoField,...]` names a Go type in the package and a C record: `struct tag`, `union tag` or a file-scope typedef name. The output file declares package `wire`, so it must be placed in that package. It carries `//go:build linux && <arch>` for the selected target (`-target arm64|amd64|386`, default the host). Members are matched by their exported spelling (first letter upper-cased) unless a `cmember=GoField` entry renames them, as `id=ID` does above.
+
+The generated file contains pairs of array declarations such as:
+
+```go
+var _ [24 - int(unsafe.Sizeof(Header{}))]byte // size of Header: Go value larger than C
+var _ [int(unsafe.Sizeof(Header{})) - 24]byte // size of Header: Go value smaller than C
+```
+
+An array length cannot be negative, so the build fails if either difference is not zero. If you change `Length` to `uint16`, the build reports:
+
+```text
+wire/layout_check.go:16:8: invalid array length int(unsafe.Offsetof(Header{}.Length)) - 4 (constant -2 of type int)
+```
+
+The line names the type and field.
+
+`-layout-c FILE` also writes a C header of `_Static_assert(sizeof(...) == N)`, `_Alignof` and `offsetof(..., member) == K` lines. Include it in the C code that uses the same record, so both sides pin the same numbers.
+
+Rules:
+
+- A Go alignment must equal the C alignment. Use a leading `_ [0]uint64` field to give a Go struct alignment 8 where C needs it.
+- For a union, a record with bit-fields or anonymous members, or a packed record, only the listed members are checked. The Go type may be a `[N]byte` carrier or a struct with `[n]byte` standing for the packed fields, and its alignment only needs to not exceed the C one. The same relaxation applies to any record whose C alignment is above 8.
+- A flexible array member is not part of `sizeof`: do not put it in the Go type.
+- The numbers are those of the selected target, and the generated file carries a build constraint for it. Generate one file per architecture you ship: sizes and offsets differ between the 64-bit targets and 386, where `long`, pointers and `size_t` are 4 bytes.
+
+The generated carrier types of `-emit-go-asm` and `-emit-syso` entries carry the same assertions automatically, so a Go compiler change or a hand edit of the generated file also fails `go build`. A record that Go cannot carry faithfully (a packed record, a record with a flexible array member, an incomplete record) is refused in the entry signature, naming the member.
+
+From Go code that calls NyanCC as a library, the same check is `nyancc.EmitGoLayoutCheck(units, target, pkg, []nyancc.GoLayoutCheck{{CType, GoType, Fields}})`.

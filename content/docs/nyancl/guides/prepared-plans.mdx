@@ -1,0 +1,236 @@
+---
+title: Prepared plans
+description: Prepare a kernel or a graph of kernels once, keep fixed inputs resident and run it again and again, with optional state between runs.
+---
+
+`Session.Execute` compiles, uploads and runs on every call. When you launch the same kernel many times, prepare it instead. A **prepared plan** checks and compiles the kernel once, snapshots its fixed inputs and keeps them resident, so each `Run` supplies only what changed.
+
+On a GPU the saving can be large, because compilation and weight uploads dominate a one-off call. Creating a plan costs about as much as one one-shot call, and each later run skips that work. Measure with your own sizes.
+
+## Prepare a kernel with resident weights
+
+Pass a command with `Tensors` to `Session.Prepare`. A binding with non-nil `Data` is a **fixed input**: the plan takes a snapshot of it. A binding with nil `Data` only declares a shape and format, and you supply it on each `Run`.
+
+This example keeps a 2 by 3 matrix `A` fixed and changes `B` on every call. Save it in a module set up as in [Installation](../installation.mdx):
+
+```go title="main.go"
+package main
+
+import (
+    "context"
+    "encoding/binary"
+    "fmt"
+    "log"
+    "math"
+    "os"
+
+    cl "github.com/nyanjit/nyancl"
+    "github.com/nyanjit/nyancl/gpu/cuda"
+)
+
+const source = `(__kernel {
+    auto m = __col(__program_id(0) * 4 + __range(0, 4));
+    auto j = __program_id(1) * 8 + __range(0, 8);
+    auto n = __row(j);
+    auto acc = __zeros(float, 4, 8);
+    for (size_t p = 0; p < K; ) {
+        auto d = K - p < 4 ? K - p : 4;
+        auto k = p + __range(0, 4);
+        auto a = __load(A, __at(m, __row(k)), (m < M) & (__row(k) < K), 0.0f);
+        auto b = __load(B, __at(__col(k), n), (__col(k) < K) & (n < N), 0.0f);
+        acc = __dot(a, b, acc, d);
+        p += d;
+    }
+    __store(C, __at(m, n), acc, (m < M) & (n < N));
+})`
+
+func fp32(values ...float32) []byte {
+    data := make([]byte, 4*len(values))
+    for i, v := range values {
+        binary.LittleEndian.PutUint32(data[4*i:], math.Float32bits(v))
+    }
+    return data
+}
+
+func main() {
+    var devices cl.Topology // nil selects the CPU
+    if os.Getenv("DEVICE") == "cuda" {
+        devices = cl.Topology{"gpu": cuda.Device{}}
+    }
+    err := cl.Open(context.Background(), func(ctx context.Context, factory cl.SessionFactory) error {
+        session, err := factory(devices, nil)
+        if err != nil {
+            return err
+        }
+        weights := fp32(1, 2, 3, 4, 5, 6)
+        plan, err := session.Prepare(ctx, cl.Command{
+            Kernel: cl.Kernel{
+                Source: source, Grid: []int{1, 1},
+                Constants: map[string]int{"M": 2, "K": 3, "N": 1},
+            },
+            Tensors: map[string]cl.Tensor{
+                "A": {Format: "float", Shape: []int{2, 3}, Data: weights},
+                "B": {Format: "float", Shape: []int{3, 1}},
+                "C": {Format: "float", Shape: []int{2, 1}},
+            },
+        })
+        if err != nil {
+            return err
+        }
+        defer plan.Close()
+        clear(weights) // the plan owns its snapshot
+
+        out := make([]byte, 8)
+        for _, input := range [][]byte{fp32(1, 0, 0), fp32(0, 0, 1)} {
+            err := plan.Run(ctx, map[string]cl.Tensor{
+                "B": {Format: "float", Shape: []int{3, 1}, Data: input},
+                "C": {Format: "float", Shape: []int{2, 1}, Data: out},
+            })
+            if err != nil {
+                return err
+            }
+            fmt.Println(math.Float32frombits(binary.LittleEndian.Uint32(out)),
+                math.Float32frombits(binary.LittleEndian.Uint32(out[4:])))
+        }
+        return nil
+    })
+    if err != nil {
+        log.Fatal(err)
+    }
+}
+```
+
+```sh
+$ go run .
+1 4
+3 6
+```
+
+The two inputs select the first and last column of `A`, so the results are those columns. To run the same program on CUDA, build with the tag. The `import` of the `cuda` package compiles either way:
+
+```sh
+DEVICE=cuda CGO_ENABLED=0 go run -tags cuda,nyanjit_no_fakecgo .
+```
+
+Notes:
+
+- Supply every dynamic binding on every `Run`, with the same format, shape and scale metadata you declared.
+- Close a plan when you are done with it. The session closes any plans you leave open when it closes, but close a large plan early if the session keeps running.
+- For the strict FP32 GPU path, keep exactly one matrix input resident, plus the bias if the kernel has one. Preparation on a GPU can support fewer kernel forms than a one-shot call.
+- Runs on one plan are serialized. Do not use one plan from several goroutines expecting parallelism. Prepare one plan per worker.
+- For `Uint` and `Rows` commands, `Prepare` captures the slice headers you passed, and `Run(ctx, nil)` runs again on the same slices. Change their contents between runs. Replacing entries in your map does not rebind the plan.
+
+## Graphs of kernels
+
+A `cl.Graph` chains several kernels. Each stage binds its own buffer names to **slots**, and slots connect one stage to the next. The plan keeps intermediate slots private, so only the graph's inputs and outputs cross the host boundary.
+
+```go
+type Stage struct {
+    Source    string
+    Grid      []int
+    Constants map[string]int
+    Bindings  map[string]Tensor   // fixed data, or shape and format only
+    Slots     map[string]string   // kernel buffer name -> graph slot
+}
+
+type Graph struct {
+    Inputs, Outputs []string
+    Stages          []Stage
+}
+```
+
+This graph computes `Y = (X * W1) * W2` with two projections that share a private slot `Q`. It uses the `projection` kernel from the previous example:
+
+```go
+matrix := func(rows, cols int, values ...float32) cl.Tensor {
+    t := cl.Tensor{Format: "float", Shape: []int{rows, cols}}
+    for _, v := range values {
+        t.Data = binary.LittleEndian.AppendUint32(t.Data, math.Float32bits(v))
+    }
+    return t
+}
+project := func(input, output string, w cl.Tensor) cl.Stage {
+    k, n := w.Shape[0], w.Shape[1]
+    return cl.Stage{
+        Source: source, Grid: []int{1, (n + 7) / 8},
+        Constants: map[string]int{"M": 1, "K": k, "N": n},
+        Bindings:  map[string]cl.Tensor{"A": matrix(1, k), "B": w, "C": matrix(1, n)},
+        Slots:     map[string]string{"A": input, "C": output},
+    }
+}
+graph := cl.Graph{
+    Inputs: []string{"X"}, Outputs: []string{"Y"},
+    Stages: []cl.Stage{
+        project("X", "Q", matrix(2, 2, 1, 2, 3, 4)),
+        project("Q", "Y", matrix(2, 1, 2, 1)),
+    },
+}
+plan, err := cl.PrepareGraph(ctx, graph)
+if err != nil {
+    return err
+}
+defer plan.Close()
+y := matrix(1, 1, 0)
+err = plan.Run(ctx, map[string]cl.Tensor{"X": matrix(1, 2, 1, 0), "Y": y})
+```
+
+For `X = [1, 0]` the result is `4`, and for `X = [0, 1]` it is `10`. Each stage here fixes `B` (the weights) and leaves `A` and `C` to the slots.
+
+Rules for graphs:
+
+- List stages in dependency order. A stage reads the graph input or any earlier result. Several stages may read the same slot.
+- Use fresh slot names for results. Every result needs a consumer, or must be an output or a state update. The final stage must produce the graph output.
+- Descriptors are rank-two dense FP32. Shapes must match exactly.
+- The plan accepts strict FP32 projections (with optional resident bias and ReLU), row softmax, and unary or binary pointwise stages on complete one-row inputs. A binary pointwise stage can join two branches.
+- The whole graph is checked before any device allocation is made. A failed run publishes nothing.
+- Input and output must not overlap. Calls are synchronous and serialized per plan.
+
+To use a device, call `PrepareGraph` on it: `cuda.Device{}.PrepareGraph(ctx, graph)`, or go through a session with `Session.Prepare(ctx, cl.Command{Graph: &graph})`.
+
+## State between runs
+
+A `cl.StatefulGraph` carries fixed-shape tensors from one run to the next. It adds `Initial`, the starting value of each state tensor, and `Updates`, which names the stage result that becomes the next value of each state.
+
+This graph keeps a running sum. The first stage computes `next = sum + X`, the second `Y = next + X`:
+
+```go
+row := func() cl.Tensor { return cl.Tensor{Format: "float", Shape: []int{1, 2}} }
+zero := row()
+zero.Data = make([]byte, 8)
+add := func(left, right, out string) cl.Stage {
+    return cl.Stage{
+        Source: `(__kernel {
+            auto i = __program_id(0) * 2 + __range(0, 2);
+            auto live = i < N;
+            auto a = __load(A, i, live, 0.0f);
+            auto b = __load(B, i, live, 0.0f);
+            __store(C, i, a + b, live);
+        })`,
+        Constants: map[string]int{"N": 2}, Grid: []int{1},
+        Bindings: map[string]cl.Tensor{"A": row(), "B": row(), "C": row()},
+        Slots:    map[string]string{"A": left, "B": right, "C": out},
+    }
+}
+g := cl.StatefulGraph{
+    Graph: cl.Graph{
+        Inputs: []string{"X"}, Outputs: []string{"Y"},
+        Stages: []cl.Stage{add("sum", "X", "next"), add("next", "X", "Y")},
+    },
+    Initial: map[string]cl.Tensor{"sum": zero},
+    Updates: map[string]string{"sum": "next"},
+}
+plan, err := cl.PrepareStatefulGraph(ctx, g)
+```
+
+Feeding `X = 2` and then `X = 3` produces `Y = 4` and then `Y = 8`: the second run sees the sum left by the first.
+
+- A kernel reads the previous value through the state's name. To use the new value in the same run, read its result slot.
+- On success the plan commits all state updates together. A failed or cancelled run commits neither the state nor your output.
+- Prepare a fresh plan to start an independent sequence.
+- **Indexed state** lets you update one row at a time. Give the state an initial tensor of shape `[capacity, D]` with `capacity` greater than one, bind the kernels' readers and the update result as `[1, D]`, and call `plan.RunAt(ctx, position, buffers)` with a zero-based row. This is how a cache of keys and values for a decoder can be updated in place. All indexed states must have the same capacity, and a plan with indexed state rejects plain `Run`.
+
+Composing several operations with named tensors, independent dimensions and state is easier with the `program` package. See [Tensor programs](./tensor-programs.mdx).
+
+## Queued runs
+
+`Prepared.Submit` and `SubmitAt` take session-owned buffers and return an event instead of blocking. See [Sessions and placement](./sessions-and-placement.mdx#queues-buffers-and-events).

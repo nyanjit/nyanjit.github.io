@@ -1,0 +1,138 @@
+---
+title: Installation
+description: Lay out the NyanCL, NyanCC and NyanJIT source checkouts, build the nyancl command and check that it works.
+---
+
+<Callout type="warn" title="Pre-release">
+NyanCL is not published yet. There is no `go install` path and no binary release. You build it from source checkouts that sit side by side, because its `go.mod` points at its compiler dependencies with relative `replace` directives.
+</Callout>
+
+## Requirements
+
+| Requirement | Why |
+|---|---|
+| Go 1.26 or newer | `go.mod` says `go 1.26.0`. |
+| Linux on amd64 or arm64 for SIMD CPU code | The CPU backend compiles kernels in process through NyanCC and NyanJIT. See [NyanJIT platforms](/nyanjit/reference/platforms) for what NyanJIT itself supports. |
+| Checkouts of NyanCC and NyanJIT | NyanCL builds against both. The NyanCC checkout must be a version that provides the front-end hooks NyanCL uses, so keep the three checkouts in step. |
+
+Optional, for GPUs:
+
+- An NVIDIA driver (`libcuda.so.1`) and NVRTC for [CUDA](./guides/cuda.mdx).
+- The HIP runtime and HIPRTC for [ROCm](./guides/rocm.mdx).
+
+Neither needs headers or an SDK at build time. The libraries are loaded when a GPU device is first used.
+
+## Source layout
+
+Put the checkouts in one parent directory with these names:
+
+```text
+workspace/
+  nyancc/
+  nyanjit/
+    backend/
+  nyancl/
+```
+
+NyanCL's `go.mod` replaces its dependencies with the sibling directories:
+
+```text title="go.mod (excerpt)"
+replace github.com/nyanjit/nyancc => ../nyancc
+replace github.com/nyanjit/nyanjit => ../nyanjit
+replace github.com/nyanjit/nyanjit/backend => ../nyanjit/backend
+```
+
+From the `nyancl` directory, check that Go resolves all three:
+
+```sh
+go version
+go list -m github.com/nyanjit/nyancc github.com/nyanjit/nyanjit github.com/nyanjit/nyanjit/backend
+```
+
+## Build the command
+
+```sh
+cd nyancl
+go build -o nyancl ./cmd/nyancl
+```
+
+This builds the CPU-only command. Add build tags for GPU backends, for example `-tags cuda` or `-tags cuda,rocm`. See [Build tags](#build-tags).
+
+You can also skip the build step and use `go run ./cmd/nyancl` from the checkout, as the examples in these docs do.
+
+## Use NyanCL from your own module
+
+Go applies the replace directives of the main module only, so your module needs the same entries. With the same sibling layout, add them to your `go.mod` with the paths adjusted:
+
+```text title="go.mod"
+module example.com/first
+
+go 1.26.0
+
+require github.com/nyanjit/nyancl v0.0.0
+
+replace github.com/nyanjit/nyancl => ../nyancl
+replace github.com/nyanjit/nyancc => ../nyancc
+replace github.com/nyanjit/nyanjit => ../nyanjit
+replace github.com/nyanjit/nyanjit/backend => ../nyanjit/backend
+```
+
+Then import the package and run `go mod tidy`:
+
+```go
+import cl "github.com/nyanjit/nyancl"
+```
+
+The module root has the package name `cl`. If you copy a kernel file out of a checkout, copy it into your module too, or embed it with `go:embed`, because the kernel source is read at run time from the string you pass.
+
+## Build tags
+
+| Tag | Effect |
+|---|---|
+| `cuda` | Includes the CUDA backend (Linux amd64 and arm64). |
+| `rocm` | Includes the ROCm backend (Linux amd64 and arm64, and Windows amd64). |
+| `nyanjit_no_fakecgo` | Needed on Linux when you build with `CGO_ENABLED=0`. Without it the link fails with a duplicate `_cgo_init` symbol. |
+
+Combine tags in one comma-separated list. A GPU build with cgo disabled looks like this:
+
+```sh
+CGO_ENABLED=0 go build -tags cuda,nyanjit_no_fakecgo -o nyancl ./cmd/nyancl
+```
+
+Importing `github.com/nyanjit/nyancl/gpu/cuda` or `.../gpu/rocm` compiles in both cases, but the device returns an error from `Capabilities` or on first use unless the matching tag is set.
+
+## Check the installation
+
+From the `nyancl` directory:
+
+```sh
+$ echo '{"A":[1,2,3,4,5],"B":[10,20,30,40,50],"C":[0,0,0,0,0]}' |
+    go run ./cmd/nyancl -n 5 testdata/add.cl
+{"A":[1,2,3,4,5],"B":[10,20,30,40,50],"C":[11,22,33,44,55]}
+```
+
+`C` holds the sums. If you built a GPU backend, run the same kernel on it. `-backend cuda` (or `rocm`) selects the device and `-device` picks its ordinal:
+
+```sh
+echo '{"A":[1,2,3,4,5],"B":[10,20,30,40,50],"C":[0,0,0,0,0]}' |
+  CGO_ENABLED=0 go run -tags cuda,nyanjit_no_fakecgo ./cmd/nyancl -backend cuda -device 0 -n 5 testdata/add.cl
+```
+
+To run the package tests, which need no GPU:
+
+```sh
+GOWORK=off go test ./...
+```
+
+## Troubleshooting
+
+| Symptom | Cause |
+|---|---|
+| Go cannot find a replacement module | The sibling directories are missing or named differently. Run the `go list -m` check above. |
+| `go: go.mod requires go >= 1.26.0` | Your Go is older than 1.26. |
+| Link error `duplicated definition of symbol _cgo_init` | You set `CGO_ENABLED=0` on Linux without `-tags nyanjit_no_fakecgo`. |
+| `CUDA backend unavailable, build with -tags cuda` | The command or program was built without the `cuda` tag. The `rocm` tag gives the equivalent message for ROCm. |
+| `nyancl: read source: open ...: no such file` | The kernel path is relative to the directory you run from. |
+| The kernel file is found but a buffer is reported missing or too short | Buffer names are case sensitive, and each buffer needs at least `-n` elements. |
+
+Next: [Quick start](./quick-start.mdx).

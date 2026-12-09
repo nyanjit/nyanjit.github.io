@@ -1,0 +1,71 @@
+---
+title: Platforms and limitations
+description: Which hosts and targets NyanCC supports, how macOS and Windows output works, and the known limits of the language and runtime.
+---
+
+NyanCC is a developer preview. Its first-class platform is **Linux on arm64 or amd64 with glibc**, a system C compiler and its headers. Everything else has separate, narrower coverage, and passing tests on Linux does not qualify another platform.
+
+## Hosts and targets
+
+A *host* is where `nyancc` runs. A *target* is what a command generates, chosen with `-target`.
+
+| Platform | As a host | As a target |
+|---|---|---|
+| Linux arm64, amd64 | Run, `-c`, `-o`, Go outputs. The primary platform. | ELF objects and executables, Go assembly, `.syso`. |
+| Linux 386 | Not a host for the command. | Preview. ELF32 objects and executables, Go assembly, `.syso`. Hosted programs need an i386 glibc sysroot. |
+| macOS arm64, amd64 | Run (needs Clang), `-c`, `-o`. | Mach-O objects, and executables linked with Clang and a macOS SDK. |
+| Windows arm64, amd64 | Windows hosts are not covered here. | COFF objects, and PE executables linked with Clang or `lld-link`. |
+| Linux riscv64, loong64, ppc64le | Not a host. | Front end only: `-E` and `-emit-raw`. No object writer. |
+
+The in-process run (the default mode) always executes code on the host, so it works only on Linux and macOS hosts, and a `-target` option is not allowed with it. Go assembly, `.syso`, the Go ABI, goroutines and freestanding startup (`-nostdlib` with `_start`) are Linux-only.
+
+See [Cross-compiling](../guides/cross-compiling.mdx) for naming a target and choosing a link driver.
+
+## macOS
+
+```sh
+nyancc -target arm64-apple-darwin -c hello.c -o hello.o
+nyancc -target x86_64-apple-darwin -o hello hello.c
+```
+
+- `-E`, `-fsyntax-only`, `-c`, `-emit-object` and hosted `-o` with the C ABI are supported. Objects are written on any host, including Linux.
+- Linking needs a Darwin-capable Clang driver (`-cc` overrides `clang`) and a macOS SDK. `-sysroot DIR` is passed to the driver as `-isysroot DIR`. A `darwin` version suffix is accepted and canonicalised by `-dumpmachine`. Objects target macOS 11.0.
+- On a macOS host the in-process run links a temporary dynamic library, loads it in the process and calls `main`. This needs Clang.
+- Mach-O objects support thread-local objects, custom sections (`__SEGMENT,__section`) and DWARF unwind tables.
+- Plain `char` is signed. Apple Silicon uses binary64 `long double` and a pointer-sized `va_list`.
+- The bundled headers cover the common Darwin libc calls. Platform-specific APIs may need declarations of your own.
+
+The NyanJIT execution API, Go outputs, `-emit-raw` and freestanding startup require Linux.
+
+## Windows
+
+```sh
+nyancc -target x86_64-pc-windows-msvc -c example.c -o example.obj
+nyancc -target aarch64-pc-windows-msvc -o example.exe example.c
+nyancc -target x86_64-pc-windows-msvc -ffreestanding -nostdlib -o bare.exe bare.c
+```
+
+- The MSVC targets use LLP64 (`long` is 32 bits), UTF-16 `wchar_t`, 64-bit `long double` and the Windows C calling conventions for scalar arguments, including variadic calls. Use `-emit-object` to combine several sources into one COFF object.
+- Hosted linking runs Clang with a Windows SDK and CRT (`-sysroot DIR` is passed as `--sysroot=DIR`), plus the SDK's legacy stdio library for names such as `printf`. With `-nostdlib` the driver runs `lld-link` directly with console entry `main`: define `int main(void)` and provide the external functions yourself. `-cc` overrides the driver in both cases.
+- Static thread-local storage through the CRT's TLS directory, weak definitions with strong-symbol override, and fixed x64 C calls that pass and return structures by value with the Microsoft convention work.
+- Windows x64 and arm64 write SEH unwind records in `.pdata` and `.xdata` for supported fixed stack frames, C call adapters and the large-stack trampoline. An unsupported frame gets a diagnostic naming the function. `-fno-unwind-tables` builds without them.
+- The bundled CRT headers cover common stdio, errno, time and stdlib interfaces.
+
+Not supported on Windows: running a program in process, C-level structured exception handlers, undefined weak symbols, variadic aggregate arguments and Microsoft-specific bit-field layout.
+
+## Language and runtime limits
+
+| Area | Limit |
+|---|---|
+| Conformance | A large subset of C23 with GNU extensions. Full conformance is not claimed. Check feature probes and diagnostics before porting a program. |
+| Standards | C23, C17 and C11, each with and without the GNU extensions. C99 and older are rejected. In the C17 and C11 modes the front end still accepts some C23 constructs (`auto` inference, attributes, `#embed`, digit separators). See [Implementation-defined behaviour](./implementation-defined.mdx#language-standards). |
+| Integers | `_BitInt` stops at 64 bits. `__int128` is not available except as a layout-only type in GNU modes. |
+| Floating point | `_Decimal*` and the Annex H types (`_Float16`, `_Float128`) are not supported. |
+| Attributes | `visibility` is accepted and ignored. `constructor`, `destructor`, `ifunc`, `naked`, alternate calling conventions such as `ms_abi`, and `scalar_storage_order` are rejected. Use the target's default ABI. |
+| Assembly | No assembly output (`-S`) and no inline assembly beyond empty templates and single-instruction hints in GNU modes. |
+| Linkage | No shared objects (`-shared`) and no static PIE. Objects, archives and C++ cannot be inputs. |
+| Optimisation and debugging | One optimisation level and no debug information. [Profile-guided block placement](../guides/profile-guided-placement.mdx) is opt-in and Linux arm64 only. |
+| Go integration | Use the C ABI for ordinary embedding. Go ABI functions, stack splitting and libc emulation have extra Go toolchain constraints: [Go ABI functions](../go/go-abi.mdx). |
+| Run mode | Programs run with the privileges of `nyancc` and without a sandbox. The JIT keeps data writable, including string literals. |
+
+Report a silently wrong result with a minimised program and the expected and observed values.

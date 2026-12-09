@@ -1,0 +1,121 @@
+---
+title: Unwinding and preemption
+description: How panics, the garbage collector and native unwinders walk through generated code, and how to let the Go runtime preempt long loops.
+---
+
+Several things need to walk the stack through generated code: a Go panic and `recover`, the garbage collector and the stack-growth machinery, native unwinders such as `backtrace()` and gdb, and asynchronous preemption. Each depends on the kind of function you generated.
+
+| Generated function | Who can unwind through it |
+| --- | --- |
+| `ContextGoManaged` | The Go runtime: panics, garbage collection, stack growth and tracebacks. |
+| `ContextNative`, `ContextForeign` | Not the Go runtime. A foreign function can be described to native unwinders with a [frame table](./frame-tables.mdx). |
+| `ContextExternal` | Whatever runs the code. Describe it with a [frame table](./frame-tables.mdx). |
+
+## Through Go frames: panics and the collector
+
+When you bind a `ContextGoManaged` template, binding registers the generated frame with the Go runtime. Go callees of that function can then grow the stack, run the garbage collector and unwind panics through it, exactly as through compiled Go code.
+
+```go
+//go:noinline
+func check(x uint64) uint64 {
+	if x == 0 {
+		panic("zero")
+	}
+	return x * 2
+}
+
+b := nyanjit.NewBuilder()
+x := b.Param()
+r := b.CallGo(b.Symbol("check"), x)
+b.Return(b.Add(r, b.Const(1)))
+program, err := b.Finish()
+// ...
+unit, err := compile.Lower(target, program, compile.Func{
+	ABI:               abi.Go,
+	Context:           compile.ContextGoManaged,
+	AssumePointerFree: true,
+	Stack:             compile.StackPolicy{Practice: abi.StackPlatform, BytesAvailable: 256},
+})
+template, err := unit.Template()
+code, err := template.Bind(execution.Symbols{"check": uint64(reflect.ValueOf(check).Pointer())})
+var f func(uint64) uint64
+err = code.Func(&f)
+
+fmt.Println(f(20)) // 41
+func() {
+	defer func() { fmt.Println("recovered:", recover()) }()
+	f(0) // panics inside check, unwinds through generated code
+}()
+fmt.Println(f(1)) // 3
+```
+
+The panic in `check` passes through the generated frame, runs the deferred function in the caller, and the generated function stays usable. See [Calling Go from generated code](../builder/calling-go.mdx) for how to set up `CallGo` targets.
+
+What makes that work:
+
+- **Pointer-free frames.** Generated frames have no pointer stack maps, so every value in them is treated as a number: `AssumePointerFree` asserts that. Go pointers are kept in memory the collector knows about, passed through `execution.Words`, or stored with [`StorePointer`](./go-pointers.mdx).
+- **The split prologue.** Every `ContextGoManaged` function begins with Go's split prologue: it compares its frame with the goroutine's stack guard and, if the stack is too small, saves its register arguments in the caller's spill area, calls the runtime to grow the stack and starts again. A frame therefore has no size limit of its own beyond `StackPolicy.BytesAvailable`, the 4,096 spill words and a 1 MiB sanity bound. The check costs two to four instructions per call. The split prologue is verified for Go 1.26 and 1.27. Built with another Go release, or with `-tags nyanjit_no_split_prologue`, managed functions keep their earlier behavior: no stack check, frames within 640 bytes (240 on 386), and no generated `CallGo` targets or `BindGroup`.
+- **Stack exhaustion is fatal.** A goroutine runs out of stack only with the runtime's ordinary "goroutine stack exceeds" fatal error, which stops the whole process. A host that compiles recursive programs from untrusted input must bound their recursion depth in the IR, for example with a depth parameter checked before each recursive `CallGo`.
+- **Registration is permanent.** The runtime cannot unregister generated code. See [lifetime](../compiler/lowering.mdx#lifetime-and-close).
+
+<Callout type="warn" title="Unregistered code cannot be unwound">
+A `ContextExternal` unit with `ABI: abi.Go` may contain Go calls, but its template registers no frame with this process's Go runtime. Mapping its bytes yourself (for example with `execution.NewCode` and no registrar) leaves the frame unregistered, and then garbage collection or stack growth in the callee unwinds through an unregistered caller and aborts the process. Turning off asynchronous preemption does not make it safe. For Go calls in this process use `ContextGoManaged` and `Bind`.
+</Callout>
+
+## Through native frames: frame tables
+
+`Unit.FrameTable()` describes, at every instruction boundary, where the caller's frame is, in DWARF terms. A front end that writes ELF files turns it into `.eh_frame` records, so `backtrace()`, `_Unwind_Backtrace`, C++ exceptions, gdb and `perf --call-graph=dwarf` unwind through the generated code. See [frame tables](./frame-tables.mdx).
+
+`FrameTable` returns `ErrUnsupported` for a `ContextGoManaged` unit, because the Go runtime unwinds those with the table `Bind` registers, and for a unit that keeps callee-saved registers in an `abi.StackNoUse` workspace.
+
+## Async-safe scopes
+
+By default, generated code has no points where the Go runtime may stop it. Code entered through `LeafFunc` or `Func` that is not `ContextGoManaged` and makes no `CallGo` contains no garbage-collection safe point. A loop in it blocks the collector, every other goroutine that needs the thread, and any stop-the-world operation until it ends. A `ContextGoManaged` function is registered with every PC unsafe for asynchronous preemption.
+
+An **async-safe scope** marks code the runtime may stop as it stops compiled Go code. Mark the scope around a loop that makes no calls and may run long:
+
+```go
+b := nyanjit.NewBuilder()
+flag := b.ParamWord(abi.Word{Kind: abi.WordPointer, Bits: abi.NativeWidth})
+n := b.Var(b.ConstNative(0))
+b.Enter(builder.AsyncSafe) // the runtime may preempt the code in this scope
+loop, done := b.NewLabel(), b.NewLabel()
+b.Bind(loop)
+b.Branch(b.IsZero(b.Load64(flag)).Not(), done)
+b.Set(n, b.Add(b.Get(n), b.ConstNative(1)))
+b.Jump(loop)
+b.Bind(done)
+b.Leave()
+b.Return(b.Get(n))
+```
+
+Compile it as `ContextGoManaged` with `AssumePointerFree` and a platform stack, bind it and expose it with `code.Func(&spin)` where `spin` is `func(*int64) uintptr`. Run it while another goroutine sets the flag:
+
+```go
+runtime.GOMAXPROCS(1)
+go func() {
+	time.Sleep(50 * time.Millisecond)
+	atomic.StoreInt64(&flag64, 1)
+}()
+spin(&flag64) // returns once the flag is set
+```
+
+With `GOMAXPROCS(1)`, the same loop without `builder.AsyncSafe` never returns: the other goroutine cannot run. With the mark it does.
+
+The raw IR spelling is `ir.ScopeExit.AsyncSafe`. Nested scopes inherit the mark.
+
+In an async-safe scope the runtime may run other goroutines and the collector, and the write-barrier flag may change. It neither moves nor shrinks the stack there, so stack-area addresses stay valid. It scans the frame and the registers conservatively, so the frame still needs no pointer maps. Preemption keeps registers, vector registers and frames intact.
+
+How quickly the runtime preempts: about one scheduler tick (10 ms) for a time slice, and a few microseconds for a collection.
+
+**Limits.**
+
+- Async-safe scopes take effect on **Go 1.26 and 1.27**. Other releases ignore the mark and leave the code unpreemptible.
+- On ppc64le the runtime restores only the floating-point half of the vector registers and returns through the `CTR` register. NyanJIT therefore makes no PC safe where a vector register or a `CTR` loop count is live. A marked scope keeps vectors in memory where each of its blocks begins, and its loops do not count in `CTR`. A loop whose body is mostly vector code has few preemptible points and may run several scheduler ticks before it stops.
+- A process run with `GODEBUG=asyncpreemptoff=1` never preempts asynchronously.
+- The compiler's own uninterruptible sequences inside the scope (frame entry and exit, write barriers) are not preempted.
+- Code outside async-safe scopes, and every function of the other contexts, is never preempted asynchronously: do not run unbounded loops there in-process.
+
+All of this rests on the Go runtime's behavior as verified for the supported releases: it preempts asynchronously only at PCs with function metadata that marks them safe, an asynchronous stop never copies the stack, and the write-barrier flag changes only with the world stopped. It is not a promise of the Go specification.
+
+Build with `-tags nyanjit_no_goregister` to exclude the private Go runtime linknames entirely. Managed binding then returns `compile.ErrUnsupported`. Registration must not run concurrently with cgo `plugin.Open`: the Go runtime's plugin loader and NyanJIT's registrar do not share a lock, so serialize those operations in your application.

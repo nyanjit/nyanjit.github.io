@@ -1,0 +1,370 @@
+---
+title: Clean-up and unwinding
+description: Release resources with the clean-up attribute and defer, and handle failures with try, catch and raise from <stdunwind.h> instead of setjmp and longjmp.
+---
+
+`setjmp` and `longjmp` jump over frames without releasing anything: open files, locks and heap blocks leak, and a stale `jmp_buf` is undefined behaviour. NyanCC offers a structured alternative made of three parts that can be used separately:
+
+1. The **clean-up attribute** runs a function when an object's scope ends, however it ends.
+2. **`defer`** runs a statement when the enclosing scope exits.
+3. **`try`, `catch` and `raise`** from `<stdunwind.h>` transfer control to a handler in an enclosing function and run every clean-up in between.
+
+Everything here works in the JIT and in `-c`, `-o` and `-emit-object` output (on arm64, amd64 and 386 targets). Check [where it is available](#where-it-is-available) for the Go outputs.
+
+## The clean-up attribute
+
+```c title="cleanup.c"
+#include <stdio.h>
+#include <stdlib.h>
+
+static void close_file(FILE **f) {
+    if (*f)
+        fclose(*f);
+}
+
+static void free_ptr(void *p) { free(*(void **)p); }
+
+int count_lines(const char *path) {
+    [[nyancc::cleanup(close_file)]] FILE *f = fopen(path, "r");
+    if (!f)
+        return -1;
+    [[nyancc::cleanup(free_ptr)]] char *buf = malloc(256);
+    int n = 0;
+    while (fgets(buf, 256, f))
+        n++;
+    return n;       // free_ptr(&buf), then close_file(&f)
+}
+```
+
+`[[nyancc::cleanup(fn)]]` on a block-scope object calls `fn(&object)` when the object's scope ends by any of these paths: falling off the end, `break`, `continue`, `goto` out of the scope, `return`, or the end of a `switch` body or `for` statement. `return e;` evaluates `e` first, then runs the clean-ups.
+
+The gcc spellings `[[gnu::cleanup(fn)]]`, `__attribute__((cleanup(fn)))` and `__attribute__((__cleanup__(fn)))` mean the same and work in every language mode, so existing GNU code compiles unchanged.
+
+### Rules
+
+- Several clean-ups in one scope run in reverse order of declaration. Clean-ups of an inner scope run before those of the outer one. A VLA's clean-up runs before its storage is released.
+- A clean-up runs only if the declaration was reached. A `goto` backward to a label before the declaration runs the clean-ups of the objects declared after the label.
+- `fn` is a plain identifier of a function declared before the object. It takes exactly one pointer parameter and returns `void`. The pointee must be the object's type with the same `const` and `volatile` qualifiers; a `void *` or `const void *` parameter accepts any object but cannot drop a qualifier.
+- The attribute is not allowed on `static`, `thread_local`, `register`, `extern` or `constexpr` objects, on function or typedef declarations, on file-scope objects or members, or twice on one object. `auto` declarations and `for` init-declarations are supported.
+- It can be written before the declaration, after the declarator, between specifiers, and after an array declarator (`int a[4] __attribute__((cleanup(f)))`). In that last position the `[[...]]` spelling appertains to the array type, as in gcc, and is refused.
+- A function parameter may carry the attribute: `int f(int x [[nyancc::cleanup(fn)]])`. It applies to definitions only. The clean-up runs when the function exits, after the clean-ups of locals, in reverse parameter order. gcc ignores the attribute on parameters.
+
+A jump into the scope of such an object past its declaration (`goto L;` over the declaration, a `case` label after it) is a constraint violation:
+
+```text
+nyancc: g.c:1:46: goto enters scope of object "x" with a cleanup attribute
+```
+
+gcc accepts this and calls `fn` on an uninitialized object.
+
+## defer
+
+`[[nyancc::defer]]` before a statement runs that statement at every edge that leaves the enclosing scope, in the same order as clean-ups:
+
+```c
+void update(pthread_mutex_t *m) {
+    pthread_mutex_lock(m);
+    [[nyancc::defer]] pthread_mutex_unlock(m);
+    // ... any return, break or goto out of this scope unlocks
+}
+```
+
+```c
+{
+    [[nyancc::defer]] puts("deferred 1");
+    [[nyancc::defer]] puts("deferred 2");
+    puts("body");
+}
+```
+
+```text
+body
+deferred 2
+deferred 1
+```
+
+A deferred statement sees variables as they are at the exit edge. It may not contain `return`, `goto`, labels or `case`/`default`, and may not declare a variably modified type; `break` and `continue` are allowed only for loops inside the deferred statement. A jump past a `defer` into its scope is a constraint violation, like a jump past a clean-up object.
+
+The statement is copied inline at every exit edge, so code size grows with the number of actions times the number of exits. Calls inside have no limit, but every comparison in a deferred statement counts, per exit, towards NyanJIT's limit of 16,384 predicate nodes per function.
+
+## Scope loops
+
+`try` is built from a `for` statement. To keep `break` and `continue` in a `try` body meaning the loop around the whole statement, the macros mark their `for` with `[[nyancc::scope]]`: such a `for` is not a target of `break` or `continue`, which keep referring to the enclosing loop or `switch` (running the `for`'s clean-ups on the way). The attribute is refused on any other statement. You rarely write it yourself.
+
+## try, catch and raise
+
+Include `<stdunwind.h>`. There are no new keywords: `try`, `catch`, `raise` and `reraise` are macros, so they only exist where you include the header.
+
+A **tag** is an object whose address names a failure class and whose type fixes the payload type:
+
+```c
+#include <stdunwind.h>
+
+unwind_tag(int)           io_error;      // payload: an int (errno)
+unwind_tag(struct parse)  parse_error;   // payload: a structure, copied
+unwind_tag(void)          cancelled;     // no payload
+```
+
+`raise(&tag, value)` copies the value into a per-thread slot and unwinds to the nearest handler. `raise(&tag)` raises a tag without payload. `try { ... } catch (...) { ... }` handles it:
+
+```c title="try.c"
+#include <stdio.h>
+#include <errno.h>
+#include <stdunwind.h>
+
+struct parse_error { int line; int col; };
+
+unwind_tag(int) io_error;
+unwind_tag(struct parse_error) parse_error;
+unwind_tag(void) cancelled;
+
+static void release(const char **name) { fprintf(stderr, "release %s\n", *name); }
+
+static void load(int what) {
+    [[nyancc::cleanup(release)]] const char *name = "resource";
+    if (what == 1) raise(&io_error, ENOENT);
+    if (what == 2) raise(&parse_error, (struct parse_error){ .line = 3, .col = 7 });
+    if (what == 3) raise(&cancelled);
+    fputs("load ok\n", stderr);
+}
+
+int main(void) {
+    for (int what = 0; what < 4; what++) {
+        try {
+            load(what);
+        } catch (&io_error, int err) {
+            fprintf(stderr, "io error %d\n", err);
+        } catch (&parse_error, struct parse_error p) {
+            fprintf(stderr, "parse error at %d:%d\n", p.line, p.col);
+        } catch (&cancelled, unwind_none) {
+            fputs("cancelled\n", stderr);
+        } catch (...) {
+            reraise;
+        }
+    }
+}
+```
+
+```text
+load ok
+release resource
+release resource
+io error 2
+release resource
+parse error at 3:7
+release resource
+cancelled
+```
+
+Output order shows the rule: the clean-ups between the `raise` and the `try` run first, then the handler.
+
+### Semantics
+
+- **Two phases.** Phase one walks the registered scopes looking for a matching handler and runs nothing. If there is none, the program stops at the `raise` with a message naming the tag; no clean-up has run, and a core dump shows all frames intact. Phase two runs the clean-ups innermost first and then enters the handler.
+- **Clauses** are tried in order and the first matching tag wins. `catch (...)` matches anything and gives no access to the payload. A `try` has at most 8 clauses.
+- **Payload.** A clause's declaration is initialized from the payload as `T name = payload`, so any type the payload converts to is accepted (an `int` tag can be caught as `long`; a structure must match). A tag without payload is caught with `unwind_none`. At most 256 bytes; a larger payload is a compile-time error.
+- **`raise` argument.** The value is assigned to an object of the tag's payload type, so a value that does not convert is a compile-time error.
+- **Handlers.** A handler that ends normally continues after the `try` statement. A `raise` inside a handler is not caught by its own `try`; it goes to an enclosing one. `reraise;` continues the exception being handled, and applies to the innermost `try` statement, so use it directly in a handler, not inside a nested `try`.
+- **`break` and `continue`** in a `try` body or handler refer to the loop around the whole statement.
+- **Jumps.** Leaving a `try` body with `break`, `continue`, `return` or `goto` is fine and runs clean-ups. A `goto` or `case` from outside into a `try` body or handler is a constraint violation.
+- **Locals.** Objects declared outside a `try` and changed inside it have their last value in the handler. NyanCC keeps just those objects in memory; others stay in registers. `-fblunt-setjmp-memory` puts every local of such a function in memory instead (observable behaviour is the same).
+- **Side effects in tag expressions.** A `try` statement evaluates the tag expressions of its clauses every time it is entered (that is how they register), so a tag expression must have no side effects.
+- **C library `raise`.** The macro replaces the name `raise`. Include `<signal.h>` before `<stdunwind.h>` and call the C function as `(raise)(SIGINT)`.
+- **Threads and coroutines.** Each thread and each [`makecontext`](./setjmp-and-contexts.mdx#contexts) stack has its own chain; a `raise` never crosses stacks.
+
+### Tags shared between files
+
+An anonymous `unwind_tag(T)` cannot be declared `extern` in two places, because the types differ. Declare in a header and define in exactly one source file:
+
+```c title="errors.h"
+unwind_tag_declare(io_error, int);
+```
+
+```c title="errors.c"
+#include <stdunwind.h>
+#include "errors.h"
+unwind_tag_define(io_error);
+```
+
+### Unwind-safe `qsort`, `bsearch` and `call_once`
+
+A translation unit that includes `<stdunwind.h>` gets NyanCC's own `qsort`, `bsearch` and `call_once` instead of the C library's. They take part in the unwind chain, so a comparator or once-function that raises passes through them and the handler of the caller runs.
+
+- After a raise out of `qsort`'s comparator, the array holds exactly the original elements, each once, in unspecified order, and the scratch buffer is freed. Nothing outside the array is read or written, whatever the comparator answers.
+- `call_once` uses the `int` of `once_flag` as its state, in a layout different from glibc's: do not use one flag with both. If the function raises, the flag is reset so that the next caller runs it again.
+- Units that do not include the header, native code, Go assembly, `.syso` and Go object entries keep the C library's functions. A freestanding build has `qsort` and `bsearch` only.
+
+## Guards and diagnostics
+
+NyanCC's rule for these features: a check is made at compile time where it can be proven and at run time otherwise, and when something is wrong the program stops. It never continues silently and never repairs a broken state.
+
+### Compile-time errors
+
+| Situation | Message (abridged) |
+|---|---|
+| `goto` or `case` past a clean-up object, or into a `try` | `goto enters scope of object "x" with a cleanup attribute` |
+| Clean-up on `static`, `thread_local`, `register`, `extern`, a member or a file-scope object | `nyancc::cleanup attribute cannot be applied to a static object ("x"); it requires an automatic block-scope object` |
+| Clean-up function does not fit the object | `cleanup function "f" takes int *, which does not accept a pointer to the type of "d" (double)` |
+| `defer` containing `return`, `goto`, a label or a jump out | `a defer statement cannot contain return` |
+| `catch` or `reraise` outside a handler | `catch or reraise outside a try statement (<stdunwind.h>)` |
+| Payload larger than 256 bytes | `static assertion failed: raise: the payload is larger than 256 bytes` |
+| Payload that does not convert to the tag's type | an `incompatible value types` error at the `raise` or `catch` |
+| An unconditional `raise` at the top level of a function that only native code can enter (a `static` callback passed to a native function, an `extern "Go"` entry nothing calls) | error naming the function |
+
+### Warning
+
+A `try` whose body contains no call that can raise gets the `try-unreachable-catch` warning:
+
+```text
+g.c:3:14: warning: nothing in the body of this try can raise (no raise, no call of a function that can), so no catch clause can ever run
+	in expansion of macro "try" at g.c:3:14
+```
+
+The check is conservative: a call through a pointer, a call of an undefined function that is not a known non-raising C or POSIX function, and any call of a program function that may raise all count as a way in, so an unknown function never produces the warning. Silence it with `-Wno-try-unreachable-catch`.
+
+### Run-time stops
+
+At run time a failed guard writes one line to standard error with raw system calls, then raises SIGABRT, and the process dies by SIGABRT (shell status 134), both in `-o` output and under the `nyancc` driver. In a Go program that embeds NyanCC, the Go runtime prints its crash report after the line and exits with status 2.
+
+| Message | Meaning |
+|---|---|
+| `raise of &E: no handler in this thread's chain (no clean-up has run)` | Phase one found no handler. |
+| `raise of &E reached a boundary: 'cmp' was entered from native code ... (no clean-up has run)` | A raise reached a function entered from outside the chain without a handler in between. |
+| `double fault: raise of &L while a clean-up of 'f' is running during an unwind, and no try inside the clean-up catches it` | A clean-up raised while unwinding. |
+| `chain corrupted by a non-local jump from native code or by a stray write (...)` | The records on the stack are inconsistent. |
+| `scope exit with live inner records ...` | A native `longjmp`, `swapcontext` or missed pop skipped scopes. |
+| `longjmp would skip N clean-up scopes: 'g', 'f'` | A plain `longjmp` would discard clean-up scopes (see [`-funwind-longjmp`](#running-clean-ups-on-longjmp)). |
+| `thread exited with N live scopes: ...` | A thread ended while holding clean-up scopes. |
+| `reraise outside a handler`, `a try statement was left out of order` | Misuse of the macros. |
+
+### Boundaries
+
+A function that can be entered from outside the chain (a callback called by native code, a thread start routine, a signal handler, an `extern "Go"` entry, an exported function) records a boundary when it is entered from non-NyanCC code, which it decides from its return address. A `raise` that reaches a boundary without a handler in between stops the program rather than unwinding through frames that hold resources it cannot know about. A callback may have its own `try`. `[[nyancc::unwind_defer]]` and `[[nyancc::unwind_skip]]`, which would let a raise pass through native frames, do not exist.
+
+Practical consequences:
+
+- A comparator that raises through the C library's `qsort` stops the program. Include `<stdunwind.h>` so that `qsort` is the bundled one.
+- Exported functions that NyanCC code calls directly pay a small return-address check on every call. Make helpers `static`.
+- A raise in a signal handler needs a `try` inside the handler; see [Signal safety](./signal-safety.mdx).
+
+## Running clean-ups on longjmp
+
+ISO C says nothing useful about a `longjmp` over objects that have clean-ups. By default NyanCC stops the program when a `longjmp`, `_longjmp` or `siglongjmp` would skip a clean-up attribute, a `defer`, a `try` frame or a VLA:
+
+```text
+nyancc: unwind: longjmp would skip 1 clean-up scope: 'work'
+```
+
+With `-funwind-longjmp` those jumps run the clean-ups, `defer` bodies and VLA releases of the skipped scopes, innermost first, as for a `raise`, and then take the jump (a value of 0 becomes 1):
+
+```c title="lj.c"
+#include <setjmp.h>
+#include <stdio.h>
+
+static jmp_buf env;
+static void release(int *p) { fprintf(stderr, "release %d\n", *p); }
+
+static void work(void) {
+    [[nyancc::cleanup(release)]] int id = 7;
+    longjmp(env, 2);
+}
+
+int main(void) {
+    int r = setjmp(env);
+    if (r == 0) work();
+    else fprintf(stderr, "recovered with %d\n", r);
+}
+```
+
+```sh
+nyancc -funwind-longjmp lj.c
+```
+
+```text
+release 7
+recovered with 2
+```
+
+Limits:
+
+- A jump that would cross a boundary with scopes of its own (a callback native code calls) still stops, naming the boundary and saying that no clean-up has run. The one exception is `siglongjmp` leaving a signal handler.
+- A clean-up that itself leaves by `longjmp` or raises is a double fault and stops the program.
+- `setcontext` and `swapcontext` are not affected.
+- Objects made with and without the flag may be linked, but the first object that embeds the `setjmp` library decides for the whole link. It is always fail-stop, never a silent skip. Do not mix them.
+- A native `longjmp` of a glibc buffer is never made to run clean-ups; see [setjmp and contexts](./setjmp-and-contexts.mdx#native-libraries).
+
+## Migrating from setjmp and longjmp
+
+| setjmp idiom | Replacement |
+|---|---|
+| `if (setjmp(jb) == 0) { work(); } else { recover(); }` | `try { work(); } catch (&err, int e) { recover(); }` |
+| `longjmp(jb, code)` | `raise(&err, code)` |
+| `int r = setjmp(jb);` followed by `switch (r)` | One `catch` clause per tag; there is no integer protocol |
+| Freeing resources by hand before `longjmp` | `[[nyancc::cleanup(fn)]]` or `[[nyancc::defer]]` on the owner |
+| A global `jmp_buf` stack | None needed: handlers are lexical |
+
+Before:
+
+```c
+static jmp_buf on_error;
+
+static void fail(int code) { longjmp(on_error, code); }
+
+int run(const char *path) {
+    FILE *f = fopen(path, "r");
+    int code = setjmp(on_error);
+    if (code != 0) {
+        if (f) fclose(f);       // easy to forget on one path
+        return code;
+    }
+    parse(f);                    // calls fail(...) on bad input
+    fclose(f);
+    return 0;
+}
+```
+
+After:
+
+```c
+unwind_tag(int) bad_input;
+
+static void close_file(FILE **f) { if (*f) fclose(*f); }
+
+int run(const char *path) {
+    try {
+        [[nyancc::cleanup(close_file)]] FILE *f = fopen(path, "r");
+        parse(f);                // calls raise(&bad_input, code) on bad input
+    } catch (&bad_input, int code) {
+        return code;
+    }
+    return 0;
+}
+```
+
+Keep `setjmp` where the jump target is genuinely dynamic (a coroutine-like use) or where the code must also link with libraries that call native `longjmp`. NyanCC's `setjmp` family is a different implementation from glibc's; see [setjmp and contexts](./setjmp-and-contexts.mdx).
+
+## Cost
+
+Measured on arm64, both in the JIT and in `-o` executables; treat as order of magnitude:
+
+| Operation | Cost |
+|---|---|
+| Function with scopes that may raise (clean-up, `defer`, VLA or `try`) | about 13 to 17 ns more per call than the same function without scopes. All nested scopes in one function share one registration. |
+| Exported function entered from NyanCC code | about 4 ns for the return-address check |
+| A `try` entered and never raising | about 60 ns |
+| A raise caught one function up | about 150 ns |
+| gcc `-O2` with `cleanup` for comparison | 1 to 4 ns |
+
+A function whose only scope is a single clean-up and that makes no other call registers nothing and costs nothing extra.
+
+## Where it is available
+
+| Output | Clean-up, `defer`, `try` |
+|---|---|
+| JIT (`nyancc file.c`, `CompileProgram`) | Yes |
+| `-c`, `-emit-object`, `-o` (hosted and `-ffreestanding -nostdlib`) | Yes |
+| `-emit-go-asm`, `-emit-syso` | Yes, inside the C code. A function with a clean-up or `defer` cannot be a direct leaf Go entry, so the package runs the C body on the system stack. An `extern "Go"` entry is a boundary: a `raise` cannot leave it into Go. |
+| Go object entries (`-abi go -emit-object`) | No. Entries must be leaf functions. |
+| `[[nyancc::go_abi]]` functions | Yes, with a status-based form; see [Go ABI functions](../go/go-abi.mdx#unwinding) |
+
+The limits and choices of the unwind chain are listed in the [implementation-defined behaviour reference](../reference/implementation-defined.mdx#clean-up-and-unwinding-extensions). The `.eh_frame` section that NyanCC objects carry (built from NyanJIT's [frame tables](/nyanjit/advanced/frame-tables)) lets debuggers and `backtrace()` walk through generated frames (see [call frame information](../reference/implementation-defined.mdx#eh_frame-call-frame-information)), but NyanCC's own unwinding never reads it; and libgcc's unwinder (C++ exceptions, `pthread_cancel`) can pass through NyanCC frames without running NyanCC clean-ups.

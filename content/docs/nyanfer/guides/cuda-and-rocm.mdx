@@ -1,0 +1,70 @@
+---
+title: CUDA and ROCm
+description: Build with GPU support, meet the driver requirements, and know which models and flags use CUDA. ROCm is available to benchmarks only.
+---
+
+The CPU is the default backend for every model. GPU support comes from [NyanCL](/nyancl), which loads the vendor driver at run time. Nyanfer needs no CUDA headers or CUDA libraries at build time.
+
+## Support at a glance
+
+| Backend | Build tag | `nyanfer` flag | Models | Platforms |
+|---|---|---|---|---|
+| CPU | none | none | all | Linux, macOS (SmolLM2 elsewhere) |
+| CUDA | `cuda` | `-cuda` | Nemotron, Qwen4 | Linux on ARM64 or x86-64 |
+| ROCm (HIP) | `rocm` | none | benchmarks only | Linux and Windows x86-64 test binaries |
+
+## CUDA
+
+### Requirements
+
+- Linux on ARM64 or x86-64.
+- An NVIDIA driver that provides `libcuda.so.1`, and a GPU of compute capability 7.5 or newer.
+- NVRTC, NVIDIA's runtime compiler library. NyanCL tries `libnvrtc.so.13`, then `libnvrtc.so.12`, then `libnvrtc.so`. The CUDA toolkit provides it. Make sure the loader can find it, for example:
+
+```sh
+export LD_LIBRARY_PATH="/usr/local/cuda/lib64:${LD_LIBRARY_PATH}"
+```
+
+The driver must support the PTX version emitted by the NVRTC you installed.
+
+### Build and run
+
+```sh
+go build -tags cuda -o nyanfer ./cmd/nyanfer
+./nyanfer -cuda -model /path/to/checkpoint -text '...' -generate 8
+```
+
+Both Nemotron and Qwen4 use CUDA device 0. There is no flag to select another device. Hide GPUs from the process with `CUDA_VISIBLE_DEVICES` to choose which one is device 0.
+
+`-cuda` with any other model, or with a binary built without `-tags cuda`, fails with an error. See each model page for what runs on the GPU: [Nemotron](../models/nemotron.mdx) and [Qwen4](../models/qwen4.mdx).
+
+### Options that change numerics
+
+| Option | Applies to | Effect |
+|---|---|---|
+| `-tensor-bf16` | Nemotron | BF16 tensor-core projections on SM120 and SM121. Can change generated tokens. |
+| `QWEN4_NATIVE_NVFP4=1` and friends | Qwen4 | Tensor-core mixture of experts and related options on SM120 and SM121. |
+
+The defaults favour FP32 arithmetic so results stay close to the CPU. Every opt-in tensor-core option is documented as potentially changing generated text.
+
+### Cancellation
+
+With `-cuda`, the command runs inference in a supervised worker process. This is NyanCL's interrupt handling: NVRTC can otherwise replace the Go program's signal handlers. Ctrl-C asks the worker to cancel and waits for cleanup. If the run is cancelled the command exits with status 130. CPU runs stay in one process and also exit with 130 on Ctrl-C.
+
+## ROCm
+
+<Callout type="warn" title="Benchmarks only">
+The `nyanfer` command has no ROCm option. The `rocm` build tag is used by the Go test binaries that compare HIP projection kernels with a vLLM CPU reference.
+</Callout>
+
+The ROCm tests are built as test binaries on a Go host and run through the launch scripts in `e2e/scripts` (`bench-windows-hip.sh`, `bench-windows-rocm.sh`, `bench-windows-large.sh`, `bench-windows-qwen4.sh` and `bench-wsl-hip.sh`). They need a HIP-capable GPU and the sibling NyanCL checkout. The Windows variants cross-build with `GOOS=windows`:
+
+```sh
+GOARCH=amd64 GOAMD64=v4 CGO_ENABLED=0 GOOS=windows go test -tags rocm -c -o nyanfer-matrix.exe ./integration
+```
+
+Use a processor that supports x86-64-v4, or choose a lower `GOAMD64` level. The scripts document the environment variables they expect at the top of each file. See [Benchmarking](./benchmarking.mdx) for how the paired checks are structured.
+
+## CPU notes
+
+The CPU backend has fast paths that depend on the host. On Linux ARM64, and on x86-64 with AVX-512F, cgo builds enable packed, batched prefill for SmolLM2. That path allows fused multiply-add rounding on complete multi-token tiles. Single-token decode and unsupported configurations use strict arithmetic. With cgo disabled, add `-tags nyanjit_no_fakecgo`.

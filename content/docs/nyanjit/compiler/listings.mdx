@@ -1,0 +1,135 @@
+---
+title: Assembly listings
+description: Read the assembly NyanJIT generates, for the host or for any other supported architecture.
+---
+
+A listing is the text form of a unit's machine code. It is the quickest way to see what a program lowered to, to compare tiers or CPU profiles, and to inspect code for an architecture you cannot run.
+
+```go
+listing, err := unit.Listing()
+if err != nil {
+	return err
+}
+fmt.Print(listing)
+```
+
+`Listing` renders the unit's exact physical layout: the instructions that `Template` encodes, with the same offsets and the same expansions. It encodes and maps nothing.
+
+For a function that sums `0..n-1` (see [Lowering](./lowering.mdx)), the loop looks like this:
+
+<Tabs items={['arm64', 'amd64']}>
+<Tab value="arm64">
+```asm
+0000  movz X14, #0x0
+0004  movz X15, #0x0
+0008  .byte 1f 20 03 d5 1f 20 03 d5
+0010  cmp X15, X0
+0014  b.hs 0x24
+0018  add X14, X14, X15
+001c  add X15, X15, #1
+0020  b 0x10
+0024  mov X0, X14
+0028  ret
+```
+</Tab>
+<Tab value="amd64">
+```asm
+0000  mov R8D, 0x0
+0006  mov R9D, 0x0
+000c  .byte 0f 1f 40 00
+0010  cmp R9, RDI
+0013  jae 0x25
+0019  add R8, R9
+001c  add R9, 1
+0020  jmp 0x10
+0025  mov RAX, R8
+0028  ret
+```
+</Tab>
+</Tabs>
+
+The `.byte` lines are the nops that pad the loop header to a 16-byte boundary, the default. Set `TargetSpec.LoopAlignment` to 1 to leave them out (see [loop alignment](./targets.mdx#loop-alignment)). The left column is the byte offset from the start of the body; branch targets are offsets too. The syntax is each architecture's own and is meant for reading. Treat it as human-readable output rather than a format to parse. Some targets differ in detail: ppc64le prefixes offsets with a colon, and the 386 listing omits offsets.
+
+An unresolved [symbol](./symbols-and-errors.mdx#symbols) appears by name, such as `movabs R11, <helper>` on amd64.
+
+## Cross-target listings
+
+A unit for any supported architecture can be listed from any host. Select the target with `TargetSpec.Architecture`:
+
+```go
+target, err := compile.NewTarget(compile.TargetSpec{Architecture: "amd64"})
+if err != nil {
+	return err
+}
+unit, err := compile.Lower(target, program, compile.Func{ABI: abi.C})
+if err != nil {
+	return err
+}
+listing, err := unit.Listing()
+```
+
+Reports are exact too, so you can read `unit.Report().CodeBytes()` or the clobbered registers for a target you cannot run. For the add program on each architecture:
+
+```text
+amd64:
+0000  lea RCX, [RDI + RSI*1]
+0004  mov RAX, RCX
+0007  ret
+
+riscv64:
+0000  add x10, x10, x11
+0004  ret
+
+ppc64le:
+  0000: add r3, r3, r4
+  0004: blr
+
+loong64:
+0000  add.d r4, r4, r5
+0004  jirl r0, r1, 0
+```
+
+Things to know when you list for another architecture:
+
+- **CPU profile.** An explicit `Architecture` with an empty `CPU` selects that architecture's baseline, and the host's CPU is never probed. An explicit amd64 listing uses a baseline without FMA3 unless `CPU.Extensions` includes `"fma"`. ppc64le listings take `CPU.Level` of `power8` (the default), `power9` or `power10`. See [CPU profiles](../reference/cpu-profiles.mdx).
+- **Native pointer width.** Native-width values follow the host that builds the IR. A program that embeds host layouts (`Data` views, stack data, cells) records the host's pointer width and lowers only for targets of that width, so a 64-bit host cannot list such a program for 386.
+- **Templates.** A `ContextExternal` template encodes for any architecture. Other contexts embed this process's runtime state, so their templates need the host. See [call contexts](./targets.mdx#call-contexts).
+- **Text only.** A listing carries no runtime unwind metadata.
+- **Unsupported architectures.** An unknown name returns an error matching `compile.ErrUnsupported`. Big-endian ppc64 is not supported.
+
+## Symbolic listings and gateways
+
+When Go-managed code calls C, the call goes through a runtime gateway whose address belongs to the process that runs the code. Two forms exist:
+
+- `Unit.Listing()` shows the concrete gateway addresses and matches the template byte for byte.
+- `Unit.ListingSymbolic()` shows symbolic gateway names such as `<nyanjit.cCallBridge1>`. It reads the same on every host.
+
+```text
+0014  movabs RAX, <cfn>
+001e  movabs R11, <nyanjit.cCallBridge1>
+0028  call R11
+```
+
+Which one you can ask for depends on the tier and on whether the unit is for another target:
+
+| Unit | `Listing` | `ListingSymbolic` |
+| --- | --- | --- |
+| Baseline engine, any target, any host | Symbolic form; works everywhere | Same text as `Listing` |
+| SSA pipeline, host target | Concrete gateways | Symbolic gateways, offsets may differ |
+| SSA pipeline, other target, with managed C calls | `ErrUnsupported` | Works |
+| No managed C calls | Works | Same text as `Listing` |
+
+The baseline engine loads gateway addresses with fixed-length sequences, so its `Listing` can name the gateways while keeping the template's offsets. In a unit the SSA pipeline lowers, offsets in `ListingSymbolic` can differ from linked offsets when symbol constants or gateway addresses use different expansion lengths. Whether a program takes the SSA pipeline is described in [tiers](./tiers.mdx).
+
+If you only need a listing of any program on any host, call `ListingSymbolic`.
+
+<Callout type="info" title="Emitter listings">
+`compile.Emitter.EmitAssembly` always uses symbolic gateways, including for the native target, so its output can differ from `Unit.Listing`.
+</Callout>
+
+## Using a listing
+
+- Compare tiers or options by lowering the same program twice and diffing the text. Use `Report().CodeBytes()` for a quick size.
+- Check what a [hardened](./hardening.mdx) function emits: blinded constants and barriers are visible in the listing.
+- Check that a loop or a branch lowered the way you expect before you spend time measuring it.
+- Look at code for an architecture you do not have. For a complete command-line tool that prints cross-target listings of a small bytecode compiler, see the `examples/stackvm` program in the [NyanJIT repository](https://github.com/nyanjit/nyanjit/blob/main/examples/stackvm/main.go) (`-S -arch loong64`).

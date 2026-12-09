@@ -1,0 +1,112 @@
+---
+title: Faulting accesses
+description: Let a load or store fault and resume the function at a handler block, instead of checking every address first.
+---
+
+A binary translator or a runtime with guard pages does not want to check an address before every access. It wants to emit the plain load or store and deal with the rare access that faults. A **faulting access** does this: when the access faults, your own signal handler resumes the function at a handler block, with every value that was live at the access intact.
+
+NyanJIT provides the code and the table that locates it. It installs no signal handler and does nothing at fault time. The handler is yours.
+
+<Callout type="warn" title="Trusted and low level">
+  The handler is outside NyanJIT's control. A wrong `ucontext` offset, a table lookup that is not async-signal-safe or a stale range gives silent corruption or a jump into unrelated code.
+</Callout>
+
+## In the Builder
+
+Call `OnFault(handler)` right after a load or store. It ends the block at that access. The code after the call runs when the access completes, and `handler` receives control when it faults. In the handler block, `FaultAddress()` reads the fault address:
+
+```go
+b := nyanjit.NewBuilder()
+addr, x := b.ParamNative(), b.ParamNative()
+handler := b.NewLabel()
+
+v := b.Load64(addr)
+b.OnFault(handler)            // the block ends at the load
+b.Return(b.Add(b.CastNative(v), x)) // runs when the load completes
+
+b.Bind(handler)               // entered when the load faults
+b.Return(b.Add(b.FaultAddress(), x))
+```
+
+- `FaultAddress()` must be the first operation after `Bind` of a label that only `OnFault` edges reach. It returns a native-width value.
+- The access's own value exists only on the normal path. Use it after `OnFault`, never in the handler, even when the access's block dominates the handler.
+- Several accesses may share one handler label. Values defined before an access are usable in the handler as for any edge.
+- In the handler, every value that was live into it and every `Var` has its value at the access: a `Set` before the access happened, one after it did not.
+
+In raw IR the access ends its segment with `TermAccess`, and `OpFaultAddress` reads the address. See [Blocks and control flow](../reference/ir/control-flow.mdx#terminators) and [Memory](../reference/ir/memory.mdx#faulting-accesses).
+
+## The fault table
+
+Lower the function, then ask the unit where each access is:
+
+```go
+unit, err := compile.Lower(target, program, compile.Func{ABI: abi.C})
+table, err := unit.FaultTable()
+```
+
+```go
+type FaultTable struct {
+	AddressRegister uint16       // DWARF number of the fault-address register
+	Entries         []FaultEntry // sorted by Start, not overlapping
+}
+
+type FaultEntry struct {
+	Start, End, Target int
+}
+```
+
+- **Entries.** A fault at an offset in `[Start, End)` resumes at `Target`, with every register as at the fault except the program counter and `AddressRegister`. The range covers accesses that take several instructions (an address materialized first, x86's variable lengths, a 386 pair).
+- **Offsets** are bytes from the start of the unit's code, as in the bytes `Template.Bytes` and `LinkAt` return. Add `Code.EntryAddress()` for absolute addresses. Hardened code's randomized entry moves the whole body.
+- **No entries** without faulting accesses. A nil `Unit` returns `compile.ErrInvalidFunction`.
+- The table lives on the `Unit` only. `Template` and `Code` do not carry it, so keep it next to the `Code` that the unit's template binds.
+
+`AddressRegister` is the register in which your handler passes the fault address, which `FaultAddress()` then reads:
+
+| Target | Register | DWARF number |
+| --- | --- | --- |
+| arm64 | X16 | 16 |
+| amd64 | R11 | 11 |
+| 386 | ECX | 1 |
+| riscv64 | X28 (T3) | 28 |
+| loong64 | R12 | 12 |
+| ppc64le | R12 | 12 |
+
+## Your signal handler
+
+The handler must do these things:
+
+1. **Install ahead of Go's**, after the runtime has initialized: call `rt_sigaction` for `SIGSEGV` and `SIGBUS` by raw system call, save Go's actions, and install yours with Go's flags (`SA_SIGINFO | SA_ONSTACK | SA_RESTART`, and on amd64 Go's `SA_RESTORER`) and mask. Go never reinstalls these two signals after initialization.
+2. **Be non-Go machine code.** It runs with arbitrary register state: no `g`, no stack growth, no allocation, no locks. Go assembly with `NOSPLIT|NOFRAME`, NyanJIT-generated C code and raw bytes all work.
+3. **Look the faulting PC up** in an immutable sorted array of absolute ranges, published through an atomic pointer. Free a replaced array only once no handler can still read it.
+4. **On a hit**, when `si_code > 0` (so a `kill` naming that PC is not taken for a fault), set the `ucontext` PC to the entry address plus `Target`, write `si_addr` into the `ucontext` slot of `AddressRegister`, and return. `sigreturn` restores everything else. **On a miss**, tail-jump to Go's saved handler with the original arguments, so Go's own faults still work.
+5. **Remove a `Code`'s ranges before `Code.Close`.** Arena pages are reused, and a stale range would send a fault in new code to an unrelated target.
+
+Go's own handler cannot do this job. In non-Go code on a goroutine stack it turns the fault into `sigpanic`, which throws a fatal error unless `debug.SetPanicOnFault` is set, and even then a panic loses the generated frame's state.
+
+NyanJIT's tests use a reference handler that is itself generated with the Builder: a C-ABI `ContextForeign` function that the kernel enters as `(signal, siginfo, ucontext)`. It reads the PC, scans its table, and on a miss tail-calls the handler it replaced with `TailCallC`. It runs on all six targets and omits the `si_code` check and the lock-free publication that a production handler needs. See [`fault_handler_linux_test.go`](https://github.com/nyanjit/nyanjit/blob/main/fault_handler_linux_test.go), and the [fault tables notes](https://github.com/nyanjit/nyanjit/blob/main/docs/fault-tables.md) for the `ucontext` slot offsets of each target.
+
+## What the handler block is guaranteed
+
+- **Loads.** A faulting load wrote nothing the program can see.
+- **Stores.** A faulting store wrote nothing when it lies within one page. A store that crosses into an inaccessible page, a vector store, and a store that the target splits may have written any of its bytes that lie in accessible memory. All other memory is unchanged.
+- **The fault address** is what your handler wrote into `AddressRegister`, at the kernel's precision. It can be coarser than the access on some targets (arm64 may report an address within the faulting granule).
+- **Ordering.** The access is an ordered operation. Nothing after it in program order runs before it faults, and lowering never moves, merges or drops it, even when its value is unused.
+
+## Where it works
+
+| Aspect | Support |
+| --- | --- |
+| Contexts | Every context except `ContextGoManaged`, which returns an error that wraps `compile.ErrUnsupported`. |
+| Targets and tiers | All six targets, at both tiers, for sealed programs and Streams, hardened or not. A program with a faulting access never takes the SSA pipeline, and `compile.Emitter` refuses it. |
+| Operations | Plain loads and stores of every width and byte order, and native 128-bit `VLoad` and `VStore` on arm64, amd64, loong64 and ppc64le. |
+| Not guarded | Atomics and `StorePointer`. A vector access that lowering would split (386 and riscv64, which have no native vectors here, a `TierBaseline` Stream, which scalarizes vectors) returns `ErrUnsupported`. |
+| Frame tables | `Unit.FrameTable` is defined at every access and every fault target, so a backtrace from the handler block finds the callers. See [Frame tables](./frame-tables.mdx). |
+| Hardening | The table stays exact. Publish your range table in memory that is read-only afterwards, because it acts as a jump table into generated code. |
+
+## Cost
+
+Each guarded access ends its block, which costs no more than the branch of an explicit check. Values live into the handler stay live through the access, which may cost registers or moves, and fusions across the access (a sign-extending load with its extension, for example) are lost. A fault edge that moves values, or whose handler reads the fault address, goes through a stub after the epilogue, so the hot path carries no moves.
+
+## Testing with the interpreter
+
+The `Fault` option of the reference interpreter in `instrument/irinterp`, `func(address uint64, bytes int, write bool) (faultAddress uint64, faulted bool)`, is called before each access that ends a `TermAccess` segment. When it reports a fault, the access does not happen and control takes the fault edge. `OpFaultAddress` then returns the address it gave. A test can inject faults at chosen accesses and compare the interpreter with native runs that fault on guard pages.

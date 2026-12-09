@@ -1,0 +1,126 @@
+---
+title: C23 support
+description: What NyanCC implements of C23 (ISO/IEC 9899:2024, N3220), the readings it takes where the standard is ambiguous, and the features it does not have.
+---
+
+NyanCC is a C23 compiler. `__STDC_VERSION__` is `202311L` by default. It checks the language against the constraints of the N3220 draft: each constraint paragraph has programs that must be diagnosed with a source position and near-miss programs that must compile. C17 and C11 are available as compatibility modes for code that predates C23.
+
+## Language modes
+
+| Option | `__STDC_VERSION__` | Meaning |
+|---|---|---|
+| `-std=c23` (default), `-std=c2x`, `-std=iso9899:2024` | `202311L` | Strict C23. Defines `__STRICT_ANSI__`. |
+| `-std=gnu23`, `-std=gnu2x` | `202311L` | C23 plus the [GNU extensions](./extensions.mdx#gnu-extensions) NyanCC implements. Does not define `__STRICT_ANSI__`. |
+| `-std=c17`, `-std=c18`, `-std=iso9899:2017`, `-std=iso9899:2018` | `201710L` | C11 keywords and library view, strict. |
+| `-std=gnu17`, `-std=gnu18` | `201710L` | C17 plus the GNU extensions. |
+| `-std=c11`, `-std=iso9899:2011` | `201112L` | C11, strict. |
+| `-std=gnu11` | `201112L` | C11 plus the GNU extensions. |
+| `-std=c99`, `c89`, `c90`, `gnu99`, `gnu89`, `-std=c2y`, `-ansi` | | Rejected. NyanCC implements C23, C17 and C11 only. |
+
+In the C11 and C17 modes the keywords that C23 added (`bool`, `true`, `false`, `nullptr`, `constexpr`, `static_assert`, `thread_local`, `alignas`, `alignof`) are ordinary identifiers, and `<stdbool.h>`, `<stdalign.h>` and `<assert.h>` provide them as macros, as in C11. `typeof` is a keyword in the `gnu` modes only. The older modes are for building existing code, not a conformance claim: the front end is still the C23 one, so features such as `auto` type inference, `[[...]]` attributes, digit separators, binary literals, `#embed`, `_BitInt` and the C23 library names (`<stdbit.h>`, `<stdckdint.h>`, `strdup`) stay available whatever the standard.
+
+Use `-std=gnu23` for code that includes glibc's headers: Linux's uapi headers rely on GNU extensions. See [Headers and libc](../guides/headers-and-libc.mdx).
+
+## What is implemented
+
+All of C23 clause 6 and the language-level parts of clause 5 are implemented, apart from the gaps listed [below](#gaps). This includes:
+
+| Area | Features |
+|---|---|
+| Types | `bool`, `true` and `false` as keywords; `nullptr` and `nullptr_t`; `_BitInt(N)` for N up to 64 and the `wb` and `uwb` suffixes; `enum` with a fixed underlying type; `_Complex` types; `_Atomic`; `typeof` and `typeof_unqual`; variable length arrays and variably modified types; `max_align_t`. |
+| Declarations | `constexpr` objects; type inference with `auto`; `thread_local`, `alignas`, `alignof`, `static_assert` (with or without a message) as keywords; empty initializers `{}`; labels before declarations and at the end of a block; unnamed parameters in definitions; `[[...]]` attributes in every position the standard allows. |
+| Attributes | `deprecated`, `fallthrough`, `maybe_unused`, `nodiscard`, `noreturn`, `unsequenced`, `reproducible`; `__has_c_attribute`. |
+| Literals | Binary literals (`0b101`), digit separators (`1'000`), UTF-8 character constants (`u8'a'`), `u8`, `u`, `U` and `L` strings and characters, hexadecimal floating constants. |
+| Expressions | `_Generic`, compound literals, designated initializers, checked integer arithmetic through `<stdckdint.h>`, `unreachable()`. |
+| Preprocessor | `#embed` with `limit`, `prefix`, `suffix` and `if_empty`, `__has_embed`, `__has_include`, `#elifdef` and `#elifndef`, `#warning`, `__VA_OPT__`, `_Pragma`. |
+| Pragmas | `#pragma STDC FP_CONTRACT`, `FENV_ACCESS`, `FENV_ROUND`, `FENV_DEC_ROUND` (accepted, ignored: there are no decimal types), `CX_LIMITED_RANGE`. `#pragma clang fp exceptions(strict|maytrap|ignore)` and the option `-ftrapping-math` choose whether floating ordering comparisons raise `FE_INVALID` for a quiet NaN; see [floating point in the reference](../reference/implementation-defined.mdx#j37-floating-point). |
+| Library headers | The standard headers are bundled, including `<stdbit.h>`, `<stdckdint.h>`, `<threads.h>`, `<stdatomic.h>`, `<complex.h>`, `<tgmath.h>`, `<fenv.h>` and `<uchar.h>`. Run-time behaviour comes from the host's glibc, with bundled fallbacks for C23 additions that older glibc versions lack (`printf` and `scanf` conversions such as `%b` and `%wN`, `strto*` with `0b`, `timespec_get` bases, `mbrtoc8`). `<math.h>` and `<complex.h>` are compiled from bundled code. |
+
+A short program that uses several of these:
+
+```c title="c23.c"
+#include <stdio.h>
+#include <stdckdint.h>
+#include <limits.h>
+
+constexpr int N = 4;
+enum small : unsigned char { A = 1, B = 255 };
+
+static const unsigned char blob[] = {
+#embed "data.bin"
+};
+
+int main(void) {
+    auto x = 1'000'000;
+    typeof(x) y = 0b1010;
+    int a[N] = {};
+    _BitInt(24) bi = 100wb;
+    int r;
+    bool overflow = ckd_add(&r, INT_MAX, 1);
+    printf("%d %d %zu %d %d\n", x, y, sizeof blob, (int)bi, overflow);
+}
+```
+
+```sh
+printf abc > data.bin
+nyancc c23.c
+```
+
+```text
+1000000 10 3 100 1
+```
+
+## Readings chosen where N3220 is ambiguous
+
+Where the standard leaves room, NyanCC takes one reading and keeps it. The ones that can matter to a program:
+
+| Clause | Reading |
+|---|---|
+| 6.9.3p1 | A file-scope `thread_local` declaration is an external definition, not a tentative one. Two of them are a duplicate definition (C17 allowed repeated `_Thread_local int a;`). |
+| 6.9.3p3 | A tentative definition with internal linkage must have complete type at that point. `static int a[]; static int a[2];` is rejected. |
+| 6.7.6p2 | `alignas` is accepted on a function parameter. |
+| 6.7.13.2p2 | An unprefixed attribute that is not in the standard list is a constraint violation. A prefixed attribute that NyanCC does not know (`[[vendor::x]]`) is ignored. |
+| 6.7.13.8.1p2 | `unsequenced` and `reproducible` go right after the parameter list. A leading `[[unsequenced]]` is rejected. |
+| 6.7.13.6p1 | `[[fallthrough]]` at the end of a nested block that is followed by a case label is accepted. gcc rejects it. |
+| 6.8.2 | A label may be followed by a declaration, and `{ l: }` is valid. |
+| 6.7.10 | `auto x = f;`, `auto (x) = 1;` and `auto x = a, y = 1.5;` are accepted. A pointer or function declarator (`auto *p = &v;`) is rejected. |
+| 6.7.2p6 | A `constexpr` object of integer type, including `_Bool`, needs an integer constant expression: `constexpr int i = 2.0;` and `constexpr _Bool b = nullptr;` are rejected. |
+| 6.6p8 | A function call is not an operand of an integer constant expression, even in the unevaluated arm of `?:`. |
+| 7.12.17, 7.22.4 | `isless` and the other comparison macros are functions, so complex or integer arguments convert instead of being diagnosed. `INTn_C` does not check its argument. |
+| 7.13.1.1p4 | `setjmp` is accepted in three more forms than the standard lists. See [setjmp and contexts](./setjmp-and-contexts.mdx#where-setjmp-may-appear). |
+
+Where NyanCC extends the language, [Extensions](./extensions.mdx) says so; the full list of implementation-defined choices is in the [implementation-defined behaviour reference](../reference/implementation-defined.mdx).
+
+## Gaps
+
+These parts of C23 are missing. Each is diagnosed at compile time with a position; none is silently ignored.
+
+| Feature | Behaviour |
+|---|---|
+| Decimal floating types (`_Decimal32`, `_Decimal64`, `_Decimal128`, `dd` constants) | Rejected: `decimal floating types are unsupported`. `DEC_EVAL_METHOD` and `__STDC_IEC_60559_DFP__` are not defined. |
+| `_BitInt(N)` for N above 64 | Rejected. `BITINT_MAXWIDTH` is 64. `volatile` and `_BitInt` bit-fields are not supported. |
+| `_Imaginary` types | Not available. `__STDC_IEC_60559_COMPLEX__` is not defined. |
+| Annex H interchange and extended types (`_Float16`, `_Float32`, `_Float128`, ...) | Not available. `__STDC_IEC_60559_TYPES__` is not defined. |
+| `__int128` arithmetic | `__int128_t` and `__uint128_t` exist as layout-only types in `-std=gnu23` so that Linux headers parse; operations on them are rejected. |
+| Extended alignment above 64 | `alignas(128)` is rejected with `unsupported alignment`. Alignments up to 64 work for objects, members and locals. In the GNU modes `__attribute__((aligned(N)))` takes powers of two up to 65536 on objects, members and record definitions (automatic objects up to 64). |
+| Atomic bit-fields | Rejected. |
+| `$` in identifiers, `void main`, `main` with an `envp` parameter | Rejected. Hosted `main` must be `int main(void)` or `int main(int, char **)`. |
+| Optional macros `FP_FAST_*`, `FE_TONEARESTFROMZERO` | Not defined. |
+| `__STDC_ISO_10646__`, `__STDC_LIB_EXT1__` (Annex K), `__STDC_ANALYZABLE__` | Not defined. |
+
+`__STDC_IEC_559__` and `__STDC_IEC_60559_BFP__` are defined. Floating-point arithmetic is IEEE 754 binary32 and binary64 with the dynamic rounding mode; floating operations are never contracted into fused multiply-adds.
+
+## Limits of generated code
+
+NyanJIT's code generator bounds the size of one function. A function larger than about 16,384 IR nodes (roughly 20,000 `if` statements or `case` labels) is rejected, and so is a function that keeps more than about 512 values live across calls. Very large generated parsers can run into this; split them. Large local arrays are not a problem: NyanCC moves them into separately probed storage.
+
+Other bounds that apply to every translation unit:
+
+| Limit | Value |
+|---|---|
+| `#include` nesting | 100 (`-fmax-include-depth=N`) |
+| Source file size | 256 MiB on the command line (`-fmax-source-bytes=N`) |
+| Identifier length | No limit; all characters are significant |
+| Hosted `main` | `int main(void)` or `int main(int, char **)` |
+
+For the behaviour of every implementation-defined, unspecified and locale-specific item of Annex J, see the [reference](../reference/implementation-defined.mdx).

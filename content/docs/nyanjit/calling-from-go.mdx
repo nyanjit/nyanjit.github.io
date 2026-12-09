@@ -1,0 +1,268 @@
+---
+title: Calling generated code from Go
+description: Call compiled functions with Code.Call, wrap them as typed Go functions with Code.Func, and pass structs, arrays and slices.
+---
+
+`nyanjit.Compile` returns an `*execution.Code`. This page covers the ways to run it from Go:
+
+| Method | Use it for |
+| --- | --- |
+| `Code.Call(words...)` | A one-off call to any entry. Passes raw native words and returns the first result word. |
+| `Code.Call1(a)` to `Code.Call4(a, b, c, d)` | The same call with one to four words as parameters, so it allocates nothing. |
+| `Code.Callee()` | Hot or concurrent calls to one entry. A `*Callee` skips the per-call admission of `Code.Call`. |
+| `Code.CallPair(words...)` and `Code.CallResults(results, words...)` | 64-bit results on 32-bit hosts, and entries with several result words. |
+| `Code.Func(&f)` | Calling the entry as a typed Go function value, with no trampoline. |
+| `Code.LeafFunc(&f)` | The same for a trusted leaf function whose mapping must be reclaimable. |
+
+All of these take the entry's [signature](./builder/ffi.mdx#call-boundaries-and-signatures) into account. By default every parameter and result is an unsigned integer word of the width you declared with `Param`, `ParamBits` or `ParamNative`.
+
+## Call and CallPair
+
+`Call` takes `uintptr` words, supplies the workspace the function needs for spills, and returns the first result word:
+
+```go
+code, err := nyanjit.Compile(program, compile.TargetSpec{}, compile.Func{ABI: abi.C})
+if err != nil { log.Fatal(err) }
+defer code.Close()
+
+result, err := code.Call(20, 22)
+```
+
+It returns `execution.ErrArity` when the number of words does not match the entry, `execution.ErrClosed` after `Close`, and `execution.ErrResultWidth` when the entry is a Go-ABI function with several result words (use `CallResults`).
+
+A narrow integer result is returned extended by the kind of its `abi.Signature` word, whatever the code left in the register: a `WordUnsigned` result is zero-extended and a `WordSigned` one is sign-extended, on every target.
+
+### Fixed-arity calls
+
+`Call` takes its words as a variadic slice and allocates once per call. `Call1`, `Call2`, `Call3` and `Call4` take one to four words as parameters and allocate nothing:
+
+```go
+result, err := code.Call2(20, 22)
+```
+
+They are `Call` in every other way: the same entries, errors, result extension and `//go:uintptrescapes` rule, so `uintptr(unsafe.Pointer(p))` written in the call expression keeps `p` alive. An entry that takes a different number of words returns `execution.ErrArity`. For no arguments, `Call()` already allocates nothing.
+
+### Repeated calls with a Callee
+
+Every `Code.Call` admits the call to the `Code` with two atomic read-modify-writes, so that `Close` cannot reclaim the mapping while a call runs. `Code.Callee` takes that admission once and keeps it until `Release`:
+
+```go
+callee, err := code.Callee()
+if err != nil { log.Fatal(err) }
+defer callee.Release()
+
+result, err := callee.Call(20, 22)
+```
+
+`Callee.Call` and `Callee.CallResults` accept the same entries as the `Code` methods and return the same errors. They allocate nothing, and `callee.Arity()` is the number of argument words the entry takes. Any number of goroutines may call through one `Callee`. The cost of the admission is small for one goroutine and grows when several goroutines share one entry, because the two atomic operations serialize on one cache line.
+
+Three rules differ from `Code.Call`:
+
+- **Pointers are not roots.** `Callee.Call` is not `//go:uintptrescapes`. Keep every object a pointer word refers to reachable (`runtime.KeepAlive`) until the call returns, and do not pass stack addresses to code that can call back into Go.
+- **Close does not wait, reclamation does.** While a `Callee` is held, `Code.Close` never blocks, but the mapping and the `CodeOptions.Finalizers` are released only after `Release`. After `Close` or `Release`, calls through the `Callee` return `execution.ErrClosed`, and so does `Code.Callee` after `Close`.
+- **Release after the last call.** `Release` is idempotent, safe to call concurrently and never waits. It must happen after every call through the `Callee` has returned, for example under the lock that orders them or after a `sync.WaitGroup`. A call that races `Release` can run in a reclaimed mapping.
+
+Forgetting `Release` is safe: the garbage collector ends the admission once the `Callee` is unreachable, never while a call through it runs. A program that holds one `Callee` per export can therefore end its lifetime by calling `Close` on each `Code` and dropping the `Callee`s.
+
+### Building argument words
+
+`execution.Words` converts typed Go values to the words the entry expects:
+
+```go
+words := execution.Words(int32(-1), uint64(35), 2.5, &buffer[0], []uint32{1, 2, 3})
+result, err := code.Call(words...)
+```
+
+| Go value | Encoding |
+| --- | --- |
+| `int`, `uint`, `uintptr`, `bool` and integers of at most 32 bits | One word. Narrow signed values are encoded at their own width, so `int32(-1)` is `0xffffffff`. |
+| `int64`, `uint64`, `float64` | A 64-bit value: one word on 64-bit hosts, two (low word first) on 32-bit hosts. Write `uint64(35)`, not an untyped `35`, which is a native `int`. |
+| `float32`, `float64` | The IEEE bit pattern. |
+| A struct or array value | The address of a read-only boxed copy. |
+| A pointer to a transferable scalar or aggregate | Its writable address. |
+| A slice | The address of a boxed slice header; generated code may write the elements. |
+
+Aggregates may contain bools, integers, floats, structs, arrays and slices, nested arbitrarily. Pointers inside aggregates, `unsafe.Pointer`, strings, maps, interfaces, channels, functions and complex numbers are rejected with `execution.ErrArgumentType` and the path of the offending field.
+
+The slice returned by `Words` owns the memory it refers to. Pass it straight to `Call`: copying its words into another slice (for example with `append`) drops that ownership. `Words` keeps the arguments reachable for the whole call, so you do not need to pin them. Heap objects do not move, so passing `&buffer[0]` for an output buffer works as long as the buffer is not empty.
+
+### Floating point and wide results
+
+Floating point values are bit patterns in ordinary words. By default a function treats them as integer words:
+
+```go
+b := nyanjit.NewBuilder()
+x, y := b.ParamBits(64), b.ParamBits(64)
+b.Return(b.FAdd(x, y))
+program, err := b.Finish()
+if err != nil { log.Fatal(err) }
+
+code, err := nyanjit.Compile(program, compile.TargetSpec{}, compile.Func{ABI: abi.C})
+if err != nil { log.Fatal(err) }
+defer code.Close()
+
+lo, hi, err := code.CallPair(execution.Words(1.5, 2.25)...)
+if err != nil { log.Fatal(err) }
+fmt.Println(math.Float64frombits(execution.Wide(lo, hi))) // 3.75
+```
+
+`CallPair` returns two words so that a 64-bit result is portable: on a 32-bit host it comes back as the low and high words, and `execution.Wide(lo, hi)` joins them. On 64-bit hosts the first word already holds the whole value and `hi` is ignored. For a narrow integer result, the high word extends the low word by kind.
+
+To pass and return floating point values in floating point registers, declare `abi.WordFloat` words instead. See [Call boundaries](./builder/ffi.mdx#call-boundaries-and-signatures).
+
+On 386, 8-, 16- and 32-bit parameters take one stack word and 64-bit parameters take two consecutive words, low word first. [ABI and architecture configuration](./builder/abi.mdx) describes the argument and result words on each target.
+
+### Several results
+
+A Go-ABI function can return several words, for example one declared with `Results(a, b)`. It returns them directly to its Go caller, and `Call` and `CallPair`, which copy one or two words, reject it with `ErrResultWidth`. `CallResults` stores every result word without reflection:
+
+```go
+results := make([]uintptr, 2)
+err := code.CallResults(results, execution.Words(uint64(6), uint64(7))...)
+```
+
+It stores one native word per result word (two for a 64-bit word on 386), with narrow integers extended by kind. It serves every entry, including one-word results and a C entry's two-word result, and `Callee.CallResults` is the same call through a `Callee`. It returns `ErrResultWidth` when `len(results)` differs from the entry's result words.
+
+## Typed Go functions with Code.Func
+
+`Code.Func(&f)` writes a checked function value into your function variable. Calling it is a direct call into the generated code, with no argument marshaling:
+
+```go
+code, err := nyanjit.Compile(program, compile.TargetSpec{}, compile.Func{
+	ABI:   abi.Go,
+	Stack: compile.StackPolicy{Practice: abi.StackPlatform, BytesAvailable: 240},
+})
+if err != nil { log.Fatal(err) }
+var add func(uintptr, uintptr) uintptr // matches the ParamNative inputs of the addition program
+if err := code.Func(&add); err != nil { log.Fatal(err) }
+fmt.Println(add(20, 22)) // 42
+```
+
+The requirements are:
+
+- **Go ABI, platform stack.** Compile with `ABI: abi.Go` and `Stack.Practice: abi.StackPlatform`. A function that needs a workspace cannot be called this way. A C-ABI or foreign entry returns `execution.ErrInvalidCodeOptions`.
+- **The function type must match the entry.** The words of the Go function type (`execution.SignatureOf`) must equal the entry's parameter words, kinds included. `Param` and `ParamBits` declare unsigned words, so use `uint64`, or declare `abi.WordSigned` with `ParamWord` to accept an `int64`. `float32` and `float64` match `abi.WordFloat` words. A pointer parameter must be a `*T` that matches the type given to `PointerParam`, or any pointer at a `WordPointer` word. By-value strings, slices, interfaces, structs and one-element arrays are their words in Go's register order. Arrays of more than one element, zero-size types and booleans are rejected. A mismatch returns `execution.ErrSignature` and leaves the variable unchanged.
+- **Results.** With one result word, the function may return nothing, or one integer or float of that word's kind. With several result words, the Go function must return exactly those words, so a Go-ABI function declared with `Results(i64, ptr, ptr)` is a `func(...) (int64, error)`. Several result words need Go 1.26 or 1.27.
+- **Lifetime.** The function value retains its `Code` and permanently quarantines the mapping, so existing function values stay callable after `Close`. New calls through the closed `Code` fail.
+
+### Reclaimable leaf functions
+
+`Code.LeafFunc(&f)` is the trusted alternative for leaf code that must be reclaimable. It follows the same signature rules as `Func` and returns a `*execution.FuncLease` instead of quarantining the mapping. The mapping is released after `Close` and the collection of every lease:
+
+```go
+var add func(uintptr, uintptr) uintptr
+lease, err := code.LeafFunc(&add)
+if err != nil { log.Fatal(err) }
+r := add(20, 22)
+runtime.KeepAlive(lease)
+```
+
+It accepts only unmanaged Go-ABI entries that need no workspace, and the code must be a leaf: no Go callbacks, stack growth or blocking foreign calls. There is no nil check or lifetime wrapper on each call, so pointer arguments must be non-nil and refer to live heap objects. Keep the lease and every argument root reachable through the invocation. `Func` has none of these obligations.
+
+For example, a signed subtraction and a floating point function:
+
+```go
+i64 := abi.Word{Kind: abi.WordSigned, Bits: 64}
+b := nyanjit.NewBuilder()
+x, y := b.ParamWord(i64), b.ParamWord(i64)
+b.Results(i64)
+b.Return(b.Sub(x, y))
+// ... Finish and Compile with ABI: abi.Go and StackPlatform ...
+var sub func(int64, int64) int64
+if err := code.Func(&sub); err != nil { log.Fatal(err) }
+fmt.Println(sub(3, 10)) // -7
+
+f64 := abi.Word{Kind: abi.WordFloat, Bits: 64}
+b = nyanjit.NewBuilder()
+p, q := b.ParamWord(f64), b.ParamWord(f64)
+b.Results(f64)
+b.Return(b.FAdd(b.FMul(p, p), b.FMul(q, q)))
+// ... compile the same way ...
+var sumSquares func(float64, float64) float64
+// sumSquares(3, 4) == 25
+```
+
+<Callout type="info" title="Pointer arguments">
+Signatures with pointer words go through a small Go wrapper that rejects nil `PointerParam` arguments and keeps the arguments reachable for the entire native call, including across callbacks into Go. Generated frames have no pointer maps, so callbacks must not replace reachable slices whose elements generated code is still using. Other memory can be passed as a pinned `uintptr`. See [Go pointers](./advanced/go-pointers.mdx) and [Safety and trust model](./reference/safety.mdx).
+</Callout>
+
+## Struct, array and slice parameters
+
+For data that is more than a few integers, describe the Go type and let NyanJIT compute field offsets, alignment and element strides:
+
+| Constructor | Parameter | Writable through `Store` |
+| --- | --- | --- |
+| `nyanjit.ValueParam[T](b)` | A struct or array by value (read-only copy). | No, but slice backing arrays inside it are. |
+| `nyanjit.PointerParam[T](b)` | A `*T` (struct or array). | Yes |
+| `nyanjit.SliceParam[E](b)` | A `[]E`. | Elements, yes; the header, no. |
+
+Each one consumes one native entry parameter and returns a `Data` view. Layouts come from the host's Go types: they are not target-independent wire formats, so the program records the host pointer width (`ir.Program.HostPointerBits`) and lowers only for targets of that width. A Builder bound to a target of another width (`NewBuilderFor`) refuses the views.
+
+```go
+type Item struct { ID uint32; Score float64 }
+type Args struct { Count uint32; Items []Item; Grid [4][4]uint8 }
+
+b := nyanjit.NewBuilder()
+args := nyanjit.ValueParam[Args](b)
+out := nyanjit.PointerParam[[2]uint64](b)
+ids := nyanjit.SliceParam[uint32](b)
+out.At("[0]").Store(b.CastUnsigned(args.Field("Count"), 64))
+out.At("[1]").Store(b.CastUnsigned(ids.Len(), 64))
+b.Return(b.CastUnsigned(args.Field("Grid[1][2]"), 64))
+program, err := b.Finish()
+if err != nil { log.Fatal(err) }
+code, err := nyanjit.Compile(program, compile.TargetSpec{}, compile.Func{ABI: abi.C})
+if err != nil { log.Fatal(err) }
+defer code.Close()
+
+var argv Args
+argv.Count = 5
+argv.Grid[1][2] = 9
+var output [2]uint64
+result, err := code.Call(execution.Words(argv, &output, []uint32{1, 2, 3})...)
+// result == 9, output == [5 3]
+```
+
+### Navigating a view
+
+| Method | Meaning |
+| --- | --- |
+| `At(path)` | A view of a field or constant array element. Paths use declared field names, dots and constant indexes: `"Items"`, `"Grid[1][2]"`, `"[2].ID"` for an array root. A path stops at a slice header. |
+| `Field(path)` | `At(path).Load()`. |
+| `Load()` | Reads a scalar leaf. Integers are zero-extended at their width (use `SignExtend` for signed arithmetic), bools have width 8, and floats are bit-pattern values for `FAdd` and friends. |
+| `Store(value)` | Writes a scalar of the matching width. Aggregates and slice headers cannot be stored, so this API never stores Go pointers or needs a write barrier. |
+| `Len()` | A native-width array length, or a fresh read of a slice's length. |
+| `Index(i, outOfBounds)` | Checks `i` against the length (unsigned) and branches to the label on failure; otherwise continues in a fresh in-bounds block with a view of the element. |
+| `Addr()`, `Base()`, `Rebase(base)` | The raw native address of a view, its base without the static offset, and a view with a replaced base. |
+
+The bounds branch is mandatory: there is no bounds predicate to discard. Values defined before it stay usable by dominance, and mutable loop state belongs in `Var`s:
+
+```go
+done := b.NewLabel()
+elem := args.At("Items").Index(b.Get(index), done)
+score := elem.Field("Score")
+elem.At("Score").Store(b.FAdd(score, b.Float64(1)))
+// ... finish this block, then Bind(done) to handle bounds failure.
+```
+
+[examples/aggregates](./examples.mdx#aggregates) is a complete loop that uses all three parameter forms.
+
+### Rules for indexed views
+
+- Root views and their `At` descendants keep their base in an entry `Var`, so they work after `Bind` and inside loops.
+- Indexed views cannot cross block boundaries (including through dominance, arithmetic aliases or `Var`s) and expire at every call, system call and atomic operation. Take a fresh `Index` in the destination block, including the other arm of a branch.
+- Reads, slice lengths and slice data pointers are not cached. Keep a length or an address in your own `Var` if you need a snapshot.
+- Nil and empty slices have no valid element index.
+- A raw `Load64`/`Store64` through an address from `Addr()` bypasses these checks. Writing into a read-only region is undefined, and Go pointer words and slice headers must never be stored.
+
+`IndexedAddress(base, index, count, scale, outOfBounds)` applies the same branch rule to raw addresses. Its three scalar operands must have the same width, and the address still needs a valid backing allocation.
+
+### Stack data and captured memory
+
+`StackData[T](b)` declares a zeroed, function-lifetime `T` in the generated function's frame (or workspace) and returns a writable view with the same `At`, `Field`, `Index` and `Len`. `ValueCell` and `SliceCell` capture existing Go memory for read-only access. Both are covered in [Memory and data](./builder/memory-and-data.mdx).
+
+### Lifetime and callbacks
+
+`Call` and `CallPair` keep the original `Words` frame, and its pointer and aggregate roots, alive until the call returns. You must match the compiled logical types: `Words` checks that the memory shape is transferable, and `Func` additionally checks the signature, but neither can know your intent. Callbacks into Go must not reallocate or replace borrowed slice backing arrays while generated code holds their addresses, including by a growing `append`. After a callback, take a fresh `Index`; raw saved addresses and rebased roots remain your responsibility.
+
+The lower-level `builder` package exposes the same API with explicit errors instead of the Builder's deferred error. See [Packages](./reference/packages.mdx).

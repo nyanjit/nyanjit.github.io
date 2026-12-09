@@ -1,0 +1,148 @@
+---
+title: Compiler overview
+description: How a program becomes executable code, and the types you meet along the way.
+---
+
+`nyanjit.Compile` turns a program into a callable `*execution.Code` in one call. Behind it sits a pipeline of separate stages. Use the stages directly when you want to compile many functions, inspect the result without running it, bind the same code several times, link symbols, write machine code to a file, or emit IR from your own front end.
+
+## The pipeline
+
+```text
+nyanjit.Builder ──Finish──▶ *ir.SealedProgram ◀──ir.Seal── *ir.Program
+ir.ProgramBuilder ──Seal──▶        │                      (hand-built IR)
+                                   │
+compile.TargetSpec ─NewTarget─▶ compile.Target
+                                   │
+                    compile.Lower(target, program, compile.Func)
+                                   ▼
+                              *compile.Unit ── Report(), Listing(), FrameTable(), FaultTable()
+                                   │ Template()
+                                   ▼
+                         *execution.Template   (bytes, relocations, report)
+                           │                │
+              Bind / BindIn / BindAll       Bytes / LinkAt
+                           ▼                ▼
+                   *execution.Code      []byte (for a file or another process)
+```
+
+| Stage | Type | What it is |
+| --- | --- | --- |
+| Program | `*ir.SealedProgram` | Validated, immutable IR plus its analyses. Produced by `Builder.Finish`, `ir.Seal` or `ir.ProgramBuilder.Seal`. See [sealed programs](./sealed-programs.mdx). |
+| Target | `compile.Target` | An architecture, a CPU profile, a vector policy and a tier, resolved once. Shared and safe for concurrent use. See [targets](./targets.mdx). |
+| Function settings | `compile.Func` | How one function is entered (ABI, context, stack policy) and what it may do. |
+| Unit | `*compile.Unit` | The result of one lowering: selected instructions, allocated registers and fixed offsets. It gives you a report, a listing and a template, and never owns executable memory. See [lowering](./lowering.mdx). |
+| Template | `*execution.Template` | The encoded, relocatable body together with its relocations and report. Binding it any number of times creates independent executable mappings. |
+| Code | `*execution.Code` | One executable mapping you can call, or turn into a typed Go function with `Code.Func`. |
+
+The Unit does the expensive work once. Its report, listing and template are lazy views of that one result, so asking for a report never encodes anything, and a listing shows exactly the instructions and offsets the template encodes.
+
+## A complete example
+
+```go title="main.go"
+package main
+
+import (
+	"fmt"
+	"log"
+
+	"github.com/nyanjit/nyanjit"
+	"github.com/nyanjit/nyanjit/backend/abi"
+	"github.com/nyanjit/nyanjit/compile"
+)
+
+func main() {
+	b := nyanjit.NewBuilder()
+	b.Return(b.Add(b.ParamNative(), b.ParamNative()))
+	program, err := b.Finish() // *ir.SealedProgram
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	target, err := compile.NewTarget(compile.TargetSpec{}) // the host
+	if err != nil {
+		log.Fatal(err)
+	}
+	unit, err := compile.Lower(target, program, compile.Func{ABI: abi.C})
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	fmt.Println(unit.Report().CodeBytes(), "bytes")
+	listing, err := unit.Listing()
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Print(listing)
+
+	template, err := unit.Template()
+	if err != nil {
+		log.Fatal(err)
+	}
+	code, err := template.Bind(nil) // a new executable mapping
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer code.Close()
+
+	result, err := code.Call(20, 22)
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Println(result)
+}
+```
+
+On linux/arm64 this prints:
+
+```text
+8 bytes
+0000  add X0, X0, X1
+0004  ret
+42
+```
+
+`nyanjit.Compile(program, spec, f)` is the same sequence in one call: it fetches the shared Target for `spec`, lowers, encodes the template and binds it.
+
+## Two ways in
+
+- **Finish, then Lower.** `nyanjit.NewBuilder()` records a program. `Finish` returns a `*ir.SealedProgram`, which you can lower for several targets and tiers, concurrently, without validating it again.
+- **Bind the Builder to a target.** `nyanjit.NewBuilderFor(target, f)` lowers each block as you build it, so no `ir.Program` is ever created. Call `b.Lower()` instead of `Finish` to get the `*compile.Unit`. This is the fastest way to compile a function you generate once. It is also the path a [`compile.Stream`](./lowering.mdx#streams) takes. A bound Builder's `Finish` returns an error, and an unbound Builder's `Lower` does.
+
+```go
+target, err := compile.NewTarget(compile.TargetSpec{Tier: compile.TierBaseline})
+if err != nil {
+	return err
+}
+b := nyanjit.NewBuilderFor(target, compile.Func{ABI: abi.C})
+b.Return(b.Add(b.ParamNative(), b.ConstNative(1)))
+unit, err := b.Lower()
+```
+
+A function you generate with the same code can be compiled against either kind of Builder, so you can switch between them, or between tiers, by changing how the Builder is created. See [tiers](./tiers.mdx).
+
+## What may be shared
+
+| Value | Concurrency |
+| --- | --- |
+| `compile.Target` | Safe for concurrent use. Share one per target. Equal specs return the same Target. |
+| `*ir.SealedProgram` | Immutable and safe for concurrent use. Compile it for several targets at once. |
+| `*compile.Unit` | Outputs are lazy and safe to request concurrently. |
+| `*execution.Template` | Immutable. Each `Bind` makes a separate mapping. |
+| `*execution.Code` | Calls and `Close` are safe from several goroutines, and `Close` is safe to repeat. The mapping is reclaimed once calls in progress have returned. |
+| `*nyanjit.Builder`, `*compile.Stream` | One function's state. Not safe for concurrent use. |
+
+Without `Harden`, the same program and function settings produce identical code from a fresh Target, a warm one, or one under concurrent load.
+
+## Where to go next
+
+- [Targets](./targets.mdx): `TargetSpec`, `NewTarget`, the shared Target, CPU features, vectors, `compile.Func` and call contexts.
+- [Lowering, reports and binding](./lowering.mdx): `compile.Lower`, reading the report, binding, lifetimes.
+- [Listings](./listings.mdx): assembly text, and listing for another architecture.
+- [Symbols, relocations and errors](./symbols-and-errors.mdx).
+- [Tiers](./tiers.mdx): the baseline engine and the optimized tier.
+- [Tuning generated code](./tuning.mdx): switch tables, select returns and block order.
+- [Optimizer](./optimizer.mdx): optional IR rewrites.
+- [Sealed programs](./sealed-programs.mdx).
+- [Hardening](./hardening.mdx).
+- [Raw IR](../advanced/raw-ir.mdx): emit IR without the Builder.
+- [Calling generated code from Go](../calling-from-go.mdx).

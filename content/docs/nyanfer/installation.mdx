@@ -1,0 +1,119 @@
+---
+title: Installation
+description: Lay out the source checkouts Nyanfer needs, build the nyanfer command with or without CUDA, and check that it runs.
+---
+
+<Callout type="warn" title="Pre-release">
+Nyanfer and NyanCL are not published yet. There is no `go install` path and no binary release. You build from a source checkout, and the build expects sibling checkouts of its dependencies.
+</Callout>
+
+## Requirements
+
+| Requirement | Why |
+|---|---|
+| Linux or macOS | The Gemma 4, Nemotron and Qwen4 executors memory-map checkpoints and are not built on other systems. SmolLM2 has no such restriction. |
+| ARM64 or x86-64 | These are the architectures [NyanJIT](/nyanjit) generates code for in the paths Nyanfer uses. |
+| Go 1.26 or newer | `go.mod` says `go 1.26.0`. The project is developed with Go 1.27. |
+| Enough RAM for the model | Each process prepares the whole model in memory. The BF16 Gemma 4 and Nemotron checkpoints need tens of GiB. |
+
+For CUDA you also need an NVIDIA driver and the NVRTC library. See [CUDA and ROCm](./guides/cuda-and-rocm.mdx).
+
+## Source layout
+
+Nyanfer's `go.mod` uses `replace` directives that point at relative paths. Check out the projects side by side in one parent directory:
+
+```text
+src/
+  nyanfer/
+  nyancl/
+  nyancc/
+  nyanjit/        (also contains nyanjit/backend)
+```
+
+The replacements are:
+
+| Module | Replaced by |
+|---|---|
+| `github.com/nyanjit/nyancl` | `../nyancl` |
+| `github.com/nyanjit/nyancc` | `../nyancc` |
+| `github.com/nyanjit/nyanjit` | `../nyanjit` |
+| `github.com/nyanjit/nyanjit/backend` | `../nyanjit/backend` |
+| `github.com/nyanjit/nyancl/distributed/planner` | `../nyancl/distributed/planner` |
+
+Nyanfer's own module path is just `nyanfer`. Run every command below from the `nyanfer` directory.
+
+## Build
+
+<Steps>
+<Step>
+
+### CPU build
+
+```sh
+go build -o nyanfer ./cmd/nyanfer
+```
+
+The result is one executable. `go run ./cmd/nyanfer ...` runs the same code without keeping a binary, and `go run .` works too because the repository root has a small `main.go` that calls the same entry point.
+
+</Step>
+<Step>
+
+### Optional: CUDA build
+
+```sh
+go build -tags cuda -o nyanfer ./cmd/nyanfer
+```
+
+The `cuda` tag compiles the CUDA paths for Nemotron and Qwen4. It only has effect on Linux with ARM64 or x86-64. Without the tag, `-cuda` fails with an error that says the tag is required.
+
+</Step>
+<Step>
+
+### Optional: no cgo
+
+On Linux the fast CPU prefill paths use cgo. To build without it, set `CGO_ENABLED=0` and add the `nyanjit_no_fakecgo` tag:
+
+```sh
+CGO_ENABLED=0 go build -tags nyanjit_no_fakecgo -o nyanfer ./cmd/nyanfer
+```
+
+</Step>
+</Steps>
+
+## Check the build
+
+Run the command without arguments. It needs a checkpoint, and says so:
+
+```sh
+$ ./nyanfer
+2026/12/19 01:14:09 specify a checkpoint directory with -model DIR or NYANFER_MODEL
+```
+
+`./nyanfer -h` lists every flag. To check the Go side without any checkpoint, run the unit tests:
+
+```sh
+go test ./...
+```
+
+Tests that need a checkpoint or a reference engine are skipped unless you set the matching environment variable. See [Verification](./guides/verification.mdx).
+
+## Getting weights
+
+Nyanfer does not download anything. Obtain the original checkpoint from the model's publisher and keep the files as published (BF16 safetensors, `config.json` and the tokenizer file). See [Supported models](./models/overview.mdx) for the files each model needs. Directory names have no meaning to Nyanfer, so you can put checkpoints anywhere and pass the path with `-model`.
+
+To avoid repeating the path, export `NYANFER_MODEL`. An explicit `-model` flag takes precedence.
+
+```sh
+export NYANFER_MODEL=$HOME/models/gemma-4-E4B-it
+```
+
+## Troubleshooting
+
+| Symptom | Cause |
+|---|---|
+| `cannot find module providing package github.com/nyanjit/...` or a missing `../nyancl` directory | The sibling checkouts are missing or in a different place. See [Source layout](#source-layout). |
+| `specify a checkpoint directory with -model DIR or NYANFER_MODEL` | Neither the flag nor the variable is set. |
+| `unsupported model_type "..."` | The checkpoint is not one of the four supported families. |
+| `-cuda is only available for Qwen4 and Nemotron` | CUDA is not implemented for the other executors. |
+| `Nemotron CUDA requires Linux arm64 or amd64 and -tags cuda` | The binary was built without `-tags cuda`. |
+| `gemma4 requires Linux or macOS` | The executor is not built for your OS. |

@@ -1,0 +1,163 @@
+---
+title: Kernel language
+description: The syntax, types, builtins, shapes, reductions and loops of the NyanCL kernel language.
+---
+
+NyanCL kernels are written in a bounded, C-like language. This page lists what it accepts. For a gentler start, read [Kernels and commands](../guides/kernels-and-commands.mdx) first.
+
+## Source structure
+
+A standalone source holds optional typed helper functions, followed by one `(__kernel { ... })` expression. Inside the expression, a buffer name refers to a binding supplied with the launch, and a constant name refers to `Kernel.Constants` (or `n` for a uint launch).
+
+```c
+__device __tensor(float, 4, 8)
+epilogue(__tensor(float, 4, 8) x, __tensor(float, 8) b)
+{
+    auto y = x + b;
+    return __select(y < 0.0f, 0.0f, y);
+}
+(__kernel {
+    // ...
+})
+```
+
+The launch mode decides which types, operations and indexing rules are available:
+
+| Launch | Element types | Notes |
+|---|---|---|
+| Uint (`Command.Uint`) | `uint` (32-bit unsigned) | Block width is a literal. Pointwise `+`, `-`, `&`, `|`, `^`. |
+| FP32 (`Command.Rows`) | `float` | Grid of one or two axes, constants, matrices, reductions and loops. |
+| Tensors (`Command.Tensors`) | Any storage format | Loads keep the element format. Arithmetic produces FP32. |
+
+The OpenCL-C-style work-item form is also accepted for uint launches:
+
+```c
+__kernel void add(const uint *A, const uint *B, uint *C, uint n) {
+    size_t i = get_global_id(0);
+    if (i < n) C[i] = A[i] + B[i];
+}
+```
+
+Unqualified buffer parameters imply global storage, and `__global` can be written to stay compatible with OpenCL C. The form accepts a declaration of the index, a guard and an assignment, and the scalar bound comes from `Command.Count`.
+
+## Declarations and calls
+
+- `auto` declares an initialized local. A load keeps its element format, and ordinary floating arithmetic produces FP32.
+- `size_t` is an index type, and `float` is an FP32 scalar. Use `0` for an index and `0.0f` for a floating value.
+- A typed tile has one or two literal dimensions, for example `__tensor(float, 4, 8)`. The element types are `uint`, `float`, `half`, `bfloat16`, `fp8_e4m3fn`, `fp8_e5m2` and `fp4_e2m1`.
+- A typed `__device` helper takes its arguments by value and returns one expression. Declare helpers before the kernel.
+- Call arguments can be positional or named. Put positional arguments first, then use `.name = expression` to reorder the rest or skip an optional argument. Each parameter can be bound once. `epilogue(acc, bias)` and `epilogue(.b = bias, .x = acc)` are the same call.
+- In the tables below, brackets mark optional arguments. Omit the brackets in source.
+- `INFINITY` and `-INFINITY` are available as floating constants.
+
+## Grid and shape
+
+| Expression | Result |
+|---|---|
+| `__program_id(axis)` | The zero-based position along a launch grid axis. |
+| `__specialize(x)` | Requires `x` to be a compile-time constant index, for example a launch constant. |
+| `__range(start, end)` | A vector of consecutive indices from `start` to `end - 1`. Both bounds must be constant and `end` must exceed `start`. For uint kernels, the width is from 1 to 65,536. |
+| `__row(x)`, `__col(x)` | Turn a length-`L` vector into a 1 by `L` row or an `L` by 1 column. |
+| `__transpose(x)` | Exchange the axes of a matrix. |
+| `__zeros(type, rows[, cols])` | A zero vector or matrix with constant extents. |
+| `__at(row, col)` | Broadcast two index expressions to form coordinates. |
+| `__index(x)` | Convert floating values to indices of the same shape. Each lane must be integral and in the range from 0 up to (not including) 2^24. |
+
+Shapes align on their trailing dimensions, and a size-one dimension expands. Adding a length-eight bias to a 4 by 8 matrix broadcasts the bias across the rows. To address every pair of row and column indices, make one index a column and the other a row:
+
+```c
+auto r = __col(__range(0, BM));
+auto c = __row(__range(0, BN));
+auto live = (r < M) & (c < N);
+auto x = __load(X, __at(r, c), .mask = live);
+```
+
+This reads a `BM` by `BN` tile. Two plain vectors of equal length would instead produce corresponding pairs of coordinates. A single index on a matrix addresses its first row. Tile sizes and buffer sizes are separate, so a small tile can iterate over a much larger buffer.
+
+## Memory and masks
+
+| Operation | Rule |
+|---|---|
+| `__load(view, index[, mask, fill])` | Reads the active coordinates. Inactive lanes get `fill`, which defaults to zero. For uint kernels, supply the fill as a constant uint. |
+| `__store(view, index, value[, mask])` | Writes the active coordinates only. |
+| `__select(mask, a, b)` | Picks `a` where the mask is true and `b` elsewhere. Both operands are evaluated. |
+
+`mask` and `fill` can be written positionally or as `.mask = ...` and `.fill = ...`. For a scalar predicate, `condition ? a : b` checks both branches for compatible type and shape and evaluates only the chosen branch at run time. Use `__select` for lane-wise choices.
+
+- Guard memory at the load or store. Wrapping an invalid load in `__select` still evaluates the load.
+- Combine conditions with comparisons joined by `&` or `|`, each in parentheses.
+- Keep writable views disjoint from every other binding, and give each output coordinate a single writer. A failed launch leaves outputs unpublished.
+- A masked load alone does not exclude the filled values from later arithmetic. Pass the mask to the reduction as well. For example, zero padding changes the maximum of an all-negative row.
+
+## Arithmetic
+
+Floating values support `+`, `-`, `*`, `/`, comparisons, `exp(x)` and `sqrt(x)`. Index expressions also support the integer remainder `%`. Index underflow, overflow and division by zero are errors. Uint values support `+`, `-`, `&`, `|` and `^`, with wrap-around arithmetic.
+
+`__fast_rsqrt(x)` permits an approximate reciprocal square root. Use positive finite normal inputs and check the error on your target device.
+
+## Reductions
+
+| Operation | Input and result |
+|---|---|
+| `__sum`, `__prod`, `__min`, `__max` | Floating values to an FP32 result. For uint kernels, uint values to a uint result. |
+| `__amax` | The maximum absolute magnitude. |
+| `__any`, `__all` | Predicates to a predicate. Use `__select` to store numeric flags. For uint kernels, nonzero counts as true and the result is 0 or 1. |
+
+The common form is `__sum(x[, axis, mask, seed])`. Name the optional arguments to skip a slot.
+
+- The mask has the shape of the input. The seed has the shape of the result.
+- An empty group returns its seed, or the operation's identity: zero for sum and absolute maximum, one for product, positive infinity for minimum, negative infinity for maximum. `__any` returns false and `__all` returns true.
+- By default the sum combines adjacent pairs, columns first for a whole matrix. Masked lanes keep their positions.
+- For uint kernels, sum and product wrap modulo 2^32. A block reduction is the final calculation of a block and cannot feed another expression. Store it by program ID.
+
+For a matrix with `M` rows and `N` columns, the axis names say which dimension is reduced:
+
+| Call | Result shape | Meaning |
+|---|---|---|
+| `__sum(x)` | Scalar | One total. |
+| `__sum(x, .axis = COLS)` | `M` by 1 | One total per row. |
+| `__sum(x, .axis = ROWS)` | 1 by `N` | One total per column. |
+
+## Loops and matrix products
+
+Use a bounded `for` with a `size_t` induction variable that starts at zero. Advance it by a positive constant in the header, or use the explicit final-increment pattern when the last step can be shorter:
+
+```c
+for (size_t p = 0; p < K; ) {
+    auto d = K - p < 4 ? K - p : 4;
+    auto k = p + __range(0, 4);
+    auto a = __load(A, __at(m, __row(k)), (m < M) & (__row(k) < K));
+    auto b = __load(B, __at(__col(k), n), (__col(k) < K) & (n < N));
+    acc = __dot(a, b, acc, d);
+    p += d;
+}
+```
+
+Here `m` is a column of output rows, `n` is a row of output columns, and `acc` was created with `__zeros(float, 4, 8)`. The last tile can use fewer than four terms. The loads still need their own masks.
+
+`__dot(a, b, acc[, depth, precision])` adds a matrix product to an FP32 accumulator. For shapes `M` by `K` and `K` by `N`, `acc` is `M` by `N`. `depth` defaults to `K`. `__dot` accepts operands in different formats, and requires an FP32 accumulator.
+
+| Permission | Effect |
+|---|---|
+| Default `__dot`, or `.precision = STRICT` | Ordered, separate FP32 multiplication and addition. |
+| `__dot` with `.precision = NATIVE` | Request a supported GPU matrix instruction. Rounding and accumulation order can change. See [CUDA](../guides/cuda.mdx#native-matrix-instructions). |
+| Pair-loop sum with `.precision = REASSOC` | Allow regrouping across source tiles. |
+| Pair-loop sum with `.precision = RELAXED` | Also permit fused multiply-add in the term and the accumulation. |
+
+The two sum permissions leave the reciprocal square root choices independent. The CPU supports strict mode only for native-instruction requests.
+
+## Storage conversions
+
+| Call | Purpose |
+|---|---|
+| `__cast(type, x)` | Convert numerically, for example to `half` before storing. Rounds to nearest, ties to even. |
+| `__bitcast(type, x)` | Reinterpret equal-width, unscaled bits. |
+| `__dequantize(x)` | Read the logical FP32 value. |
+| `__scaled_view(data, format, scales[, axis, global_scale])` | Combine separate read-only packed data and scale bindings. |
+| `__quantize(x, format[, axis, rounding, global_scale])` | Produce packed values and block scales from finite inputs. CPU only. |
+
+`__quantize` supports `NVFP4`, `MXFP4`, `MXFP8` and `MXFP8_E5M2`. The default axis is the last dimension, `NVFP4` defaults to global scale 1, and every changed block must be covered completely. See [Typed storage](../guides/typed-storage.mdx).
+
+## Host C launches
+
+Inside a hosted C program, `nyancl_launch(queue, blocks, (__kernel { ... }))` runs a kernel against fixed-size C arrays. See [Inline kernels in C](../guides/inline-c.mdx).

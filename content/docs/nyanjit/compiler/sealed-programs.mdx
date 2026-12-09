@@ -1,0 +1,127 @@
+---
+title: Sealed programs
+description: How Finish and ir.Seal produce an immutable, validated program, what you may do with it, and how it behaves under concurrency.
+---
+
+`Builder.Finish` returns a `*ir.SealedProgram`. A sealed program owns an immutable, validated snapshot of the IR together with the architecture-independent analyses compilers need. You can compile it any number of times, concurrently, for different targets, tiers and function options, without cloning or validating it again.
+
+```go
+b := nyanjit.NewBuilder()
+b.Return(b.Add(b.ParamNative(), b.ConstNative(1)))
+program, err := b.Finish() // validated once; immutable from here on
+```
+
+## What it holds
+
+A sealed program holds the validated instructions, the scope table, variable declarations, the labeled control graph, signatures, stack areas and finalizers, plus analyses: instruction regions, scope bounds and local declarations, loops, use positions, floating-point homes and label parameters, and the entry parameter widths. Some analyses are computed lazily and cached on first use.
+
+Everything target-specific is built later. Each `compile.Unit` makes its own home plans, selected values, allocation state and physical operations, and a shared `compile.Target` leases scratch buffers from a pool for each lowering. A sealed program's own storage is only read.
+
+## Seal and the mutable form
+
+`ir.Program` is the mutable form for construction and inspection. Its fields are public, so Go cannot tell when an edit makes earlier validation stale. A sealed program is therefore an opaque handle, detached from every mutable value.
+
+| Function | Effect |
+| --- | --- |
+| `Builder.Finish()` | Seals what the Builder recorded. It rewrites scope entries, then validates once, so every program is validated exactly once. |
+| `ir.Seal(p)` | Copies `p`, validates the copy and computes analyses. You can keep using and editing `p`. Errors are a `*ir.ValidationError` or `ir.ErrPredicateLimit`. |
+| `ir.SealOwned(p)` | Validates `p` and takes it without copying. Do not use `p`, or any slice reachable from it, afterwards. |
+| `ir.ProgramBuilder.Seal()` | Lays out the reachable blocks and seals. See [raw IR](../advanced/raw-ir.mdx). |
+| `sealed.Clone()` | Returns an independent, editable `*ir.Program`. |
+| `ir.Analyze(p)` | Analyzes a valid program you keep owning. Used for programs you build and validate yourself. |
+
+The compiler accepts an `ir.Input`, which both `*ir.SealedProgram` and a raw `*ir.Program` satisfy. A raw program is detached and validated again on every compilation, because its public fields are mutable. To reuse hand-built IR, seal it once:
+
+```go
+sealed, err := ir.Seal(raw)
+if err != nil {
+	return err
+}
+unit, err := compile.Lower(target, sealed, compile.Func{ABI: abi.C})
+```
+
+A function that only forwards programs to the compiler should take `ir.Input`.
+
+## Reading a sealed program
+
+A sealed program exposes read-only accessors:
+
+| Accessor | Returns |
+| --- | --- |
+| `Len`, `Arity` | Number of instructions and of logical entry parameters. |
+| `Signature` | The entry's `abi.Signature`, with nil lists derived. A copy. |
+| `Result`, `ResultParts` | The result value, or the values of a multi-word return. |
+| `Instructions`, `Variables`, `ScopeExits`, `Control`, `StackAreas` | The program's tables. |
+| `ParameterTypes` | Host Go aggregate types of entry parameters. |
+| `Finalizers` | The list of resource finalizers. |
+| `HostPointerBits` | 0, or the pointer width of the process whose layouts the program embeds. |
+| `Analysis()` | Query methods such as `ScopeAt`, `Parent`, `Bounds`, `Locals`, `VarUses`, `VarSets`, `Uses`, `LastUse`, `Dominates`, `HasLoop`, `IsFloating` and `LabelFloating`. |
+
+**Do not modify what these return.** The accessors lend you the program's own storage (`Instructions`, `Variables`, `Control` and the slices they reach: `Args`, `Data`, `Effect`, predicates) without copying. The compiler trusts the validation done at sealing, so an edit, even an assignment to `Instructions()[i]`, can compile into code that reads arbitrary registers or memory. See [Safety](../reference/safety.mdx).
+
+`Builder.ConstVector` copies its input bytes and `Builder.ShuffleLanes` records its own copy of the lane indices, so you can reuse either slice as soon as the call returns. After `Finish`, vector constants and shuffle masks may share one backing array, so treat each instruction's `Data` as read-only and use `Clone` before editing any bytes.
+
+To inspect a program freely or to edit it, work on a clone:
+
+```go
+raw := program.Clone()
+for i := range raw.Instructions {
+	if raw.Instructions[i].Op == ir.OpConst {
+		raw.Instructions[i].Imm = 100
+	}
+}
+edited, err := ir.Seal(raw) // validates the edited copy; program is unchanged
+```
+
+`Clone` copies nested argument and effect slices, literal data and control predicates. Only the `Finalizers` list is shared, so the codes built from a clone share their open-code count with the original (see [Lifetime](./lowering.mdx#lifetime-and-close)). Changes to the raw input you sealed, or to a clone, cannot change an existing sealed program.
+
+A zero-value or nil sealed program fails compilation with `ErrInvalidFunction`; it never crashes.
+
+## Compile-time constants
+
+`compile.Func.Constants` does not edit your sealed program. The compiler edits one owned copy, seals it again and validates it, so the original stays unchanged and reusable with other constants.
+
+## Concurrency
+
+A `*ir.SealedProgram` is safe for concurrent use. A common pattern is to compile one program for every target in parallel:
+
+```go
+archs := []string{"amd64", "arm64", "riscv64", "ppc64le", "loong64"}
+var wg sync.WaitGroup
+for _, arch := range archs {
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		target, err := compile.NewTarget(compile.TargetSpec{Architecture: arch})
+		if err != nil {
+			log.Print(err)
+			return
+		}
+		unit, err := compile.Lower(target, program, compile.Func{ABI: abi.C})
+		if err != nil {
+			log.Print(err)
+			return
+		}
+		fmt.Println(arch, unit.Report().CodeBytes())
+	}()
+}
+wg.Wait()
+```
+
+The guarantees:
+
+- Lowering reads the sealed storage and writes only to its own Unit, so units from one program, for different targets or options, can be built and queried at the same time.
+- `Unit.Report`, `Listing`, `ListingSymbolic` and `Template` never modify the sealed source. Request them concurrently.
+- A shared `compile.Target` hands each lowering its own scratch buffers, and each Unit owns the storage its lazy outputs need.
+- Without `Harden`, concurrency does not change the output.
+
+A `*nyanjit.Builder` is single-function state and is not safe for concurrent use. Build a program in one goroutine, then share the result.
+
+## When to seal
+
+- **Compile once, run once.** `nyanjit.Compile(program, spec, f)` or a bound Builder is enough.
+- **Several targets or tiers.** `Finish` once and lower the sealed program for each. See [tiers](./tiers.mdx).
+- **Rewrites.** [`opt.Pipeline`](./optimizer.mdx) takes and returns sealed programs. Keep the original as a fallback.
+- **Your own IR.** Build a `*ir.Program` or use `ir.ProgramBuilder`, seal once, and compile the result repeatedly. See [raw IR](../advanced/raw-ir.mdx).
+
+The program itself owns no executable memory. Compiled code owns its mappings, and releases them when it is closed.

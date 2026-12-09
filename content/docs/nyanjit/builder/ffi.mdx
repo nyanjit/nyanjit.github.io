@@ -1,0 +1,208 @@
+---
+title: FFI and system calls
+description: Call C functions and Linux system calls from generated code, and describe call boundaries with signatures.
+---
+
+Besides [Go functions](./calling-go.mdx), generated code can call C functions and make raw Linux system calls. Every call states what it passes and returns as a list of **words**, and carries an explicit description of what it clobbers.
+
+## Calling C
+
+`CallC(target, args...)` emits a call through the platform C ABI and returns one integer result. The target is the address of a C function, as a constant or a [symbol](./values.mdx#symbols):
+
+```go
+b := nyanjit.NewBuilder()
+x := b.Param()
+b.Return(b.Add(b.CallC(b.ConstNative(uint64(entry)), x), b.Const(1)))
+```
+
+Here `entry` is the address of another C-ABI function. It can come from `execution.Code.EntryAddress` of a generated function, a function pointer that you resolved elsewhere, or a callback registered through the `foreign` package. Compile the caller with a call context that permits outbound calls:
+
+| Context | C calls |
+| --- | --- |
+| `compile.ContextForeign` | Direct C calls. Use it for generated C entries that run in a foreign (non-Go-managed) thread context. |
+| `compile.ContextGoManaged` | C calls through the runtime gateway from a registered Go frame. |
+| `compile.ContextNative` | None. |
+| `compile.ContextExternal` | C calls to symbols resolved when linking, for code that runs outside this process. |
+
+Outbound calls and system calls require `abi.StackPlatform`. `Code.Bind` on a `ContextNative` function that makes a call fails with `execution.ErrExternalCallOnly`. See [Call contexts](./abi.mdx#call-contexts).
+
+### Arguments
+
+`CallC` arguments are unsigned integers and follow the target psABI for their IR widths. Pass a 64-bit IR value (for example `b.CastUnsigned(x, 64)`) for a 64-bit C parameter.
+
+- Values of 8 or 16 bits are zero-extended.
+- On loong64 and riscv64, a 32-bit argument is sign-extended to 64 bits, including `uint32` bit patterns.
+- For a signed `char`, `short` or `int` parameter, call through `Call` with an `abi.WordSigned` word. Lowering then sign-extends it as the psABI has the caller do: 8- and 16-bit ones on amd64 and 386, 8-, 16- and 32-bit ones on ppc64le, riscv64 and loong64, none on arm64 (whose callees extend).
+- A C entry with a narrow `WordSigned` result returns it sign-extended, as riscv64, loong64 and ppc64le C callers expect. riscv64 and loong64 also return a 32-bit `WordUnsigned` result sign-extended from bit 31, as their psABIs extend `unsigned int`. `Code.Call` returns a narrow result extended by its kind.
+
+Functions that call each other can agree to keep narrow integers zero-extended instead. A function compiled with `compile.Func.ZeroExtendedNarrow` takes narrow integer parameters zero-extended without extending them again and returns narrow results zero-extended. A call whose `abi.CallEffect` sets `ZeroExtendedNarrow` passes narrow arguments zero-extended and reads the narrow result as it is. A caller that passes other upper bits to such a function gets undefined behavior.
+
+### The foreign package
+
+The `foreign` package describes native function pointers and Go callbacks with C signatures:
+
+| Function | Purpose |
+| --- | --- |
+| `foreign.New(address, sig, effect)` | Describes a C-ABI function pointer with an `abi.Signature`. A nil effect uses the conservative platform C ABI contract. |
+| `foreign.RegisterCallback(fn)` | Registers a Go function as a C-ABI callback and returns its C function pointer as a `ForeignFunc`. Arguments and the single result must be `uintptr`. Callbacks are NyanJIT's own stubs, entered through the Go runtime's `cgocallback`. Registration lasts for the process lifetime, and at most 65,536 callbacks exist. |
+| `foreign.Call(b, target, args...)` | Emits a signature-checked call and returns its result `Value`. |
+| `foreign.Wrap(fn)` | Returns a C function that calls `fn` and saves and restores the registers `fn`'s effect declares clobbered. See [Call effects](#call-effects). |
+
+```go
+callback, err := foreign.RegisterCallback(func(a uintptr) uintptr { return a + 100 })
+if err != nil { log.Fatal(err) }
+
+b := nyanjit.NewBuilder()
+result, err := foreign.Call(b, callback, b.Param())
+if err != nil { log.Fatal(err) }
+b.Return(result)
+program, err := b.Finish()
+if err != nil { log.Fatal(err) }
+
+code, err := nyanjit.Compile(program, compile.TargetSpec{}, compile.Func{
+	ABI: abi.Go, Context: compile.ContextGoManaged, AssumePointerFree: true,
+	Stack: compile.StackPolicy{Practice: abi.StackPlatform, BytesAvailable: 640},
+})
+if err != nil { log.Fatal(err) }
+r, err := code.Call(5) // 105
+```
+
+`foreign.New` rejects a `WordPointer` word and more than one result word.
+
+C-created threads can enter a callback with or without cgo: the runtime lends each such thread an M for the duration of the call. A Go panic in the callback unwinds through the C frames to the Go caller of the C call. Callbacks, and `execution.CallForeign`, need a C-call runtime. With cgo, `runtime/cgo` provides it. In a `CGO_ENABLED=0` build, NyanJIT supplies the hooks itself unless you build with `-tags nyanjit_no_fakecgo`, and `execution.RegisterForeignCallback` returns an error that matches `execution.ErrUnsupported` (`foreign.RegisterCallback` reports `backend.ErrInvalidFunction` for any registration failure). See [Build tags](../reference/platforms.mdx#build-tags).
+
+`execution.RegisterForeignCallback(fn)` is the lower-level form. It accepts functions of boolean, integer, pointer, `float32` and `float64` parameters and at most one result of such a type.
+
+## System calls
+
+`Syscall(number, args...)` emits a raw Linux system call with up to six arguments and returns its raw result, including negative error values.
+
+System calls need a platform stack and a call context that runs outside the Go runtime's control. Use `ContextExternal` for code that is written to an executable or otherwise run outside this process, and link its template with `Bytes` or `LinkAt`. `Code.Call` does not provide the runtime transition for raw system calls, so binding such a function in-process fails.
+
+The [elfwrite example](../examples.mdx#elfwrite) builds a standalone executable whose body is one `write(1, ...)` call:
+
+```go
+number := b.Const(writeNumber) // 1 on amd64, 64 on arm64 and riscv64
+b.Syscall(number, b.Const(1), buffer, length)
+b.Return(b.Const(0))
+// ...
+unit, err := compile.Lower(target, program, compile.Func{
+	ABI: abi.C, Context: compile.ContextExternal,
+	Stack: compile.StackPolicy{Practice: abi.StackPlatform, BytesAvailable: 4096},
+})
+template, err := unit.Template()
+bytes, err := template.Bytes(nil) // or template.LinkAt(symbols, base)
+```
+
+System call numbers are those of the target architecture, so you choose them per architecture.
+
+### Direct calls to symbols
+
+In a `ContextExternal` unit, a call to a bare symbol normally loads the symbol's absolute value and calls through a register. Set `compile.Func.PCRelativeSymbols` to emit a direct call instead, for an object writer whose linker resolves the symbol:
+
+```go
+b.CallC(b.Symbol("mix"), x)
+```
+
+- It applies to amd64, 386 and arm64, at both tiers. arm64 also gets direct tail branches for `TailCallC`. Other targets keep their usual call sequences.
+- It requires `compile.ContextExternal`.
+- A function pointer loaded from a symbol slot (`b.Load64(b.Symbol("slot"))`) is still an indirect call.
+- If lowering needs the SSA pipeline, it returns `compile.ErrUnsupported`.
+
+`Template.Bytes` leaves the branch displacements zero for the linker. `Template.Relocations()` locates each field:
+
+| Encoding | Offset | Displacement |
+| --- | --- | --- |
+| `machine.RelocARM64Branch26` | Start of the `BL` or `B` | Signed 26-bit word displacement from the instruction. |
+| `machine.RelocAMD64PCRel32`, `machine.Reloc386PCRel32` | Start of the four-byte field | Signed byte displacement from the end of the field. |
+
+When you know the load address, `Template.LinkAt` resolves the branches itself and rejects unreachable or misaligned targets (reach is 128 MiB on arm64 and 2 GiB on x86) with `backend.ErrInvalidFunction`. `Bind` and `BindIn` reject a template with direct branch relocations with `execution.ErrInvalidCodeOptions`, so leave the option off for JIT binding.
+
+On 386 a system call is `INT 0x80` and passes only the low 32 bits of the number and of each argument. Split a 64-bit kernel argument into words yourself, as libc does for `_llseek`. The result is `EAX` sign-extended, so `-errno` and the unsigned error test `r >= -4095` read as on the 64-bit targets. Truncate the result to 32 bits for the raw value, such as an `mmap2` address.
+
+## Call effects
+
+`CallWithEffect(target, effect, args...)` accepts an explicit `abi.CallEffect` instead of the conservative ABI clobbers. The call takes its convention from `effect.ABI` and its signature from `effect.Signature`. The effect lists the registers, memory and stack the callee touches, and it must cover every transitive callee. Calls and system calls require `abi.StackPlatform`.
+
+An effect may also widen the clobbers to registers the C convention preserves. A C-ABI function then saves and restores them in its frame, at both tiers. Lowering returns `compile.ErrInvalidFunction`, naming the call and the register, for an effect that clobbers a register that a call may not change, at every tier and in every context. These registers are the stack pointer, the thread and global pointers, g, the frame pointer and the registers that lowering reserves:
+
+| Target | Registers a call may not clobber |
+| --- | --- |
+| amd64 | RSP, RBP, R14 |
+| 386 | ESP, EBP |
+| arm64 | SP, X28, X29 |
+| riscv64 | X2, X3, X4, X8, X9, X27 |
+| loong64 | R2, R3, R22, R23, R29, R30 |
+| ppc64le | R1, R13, R29, R30, R31 |
+
+To call a C function that clobbers one of them, wrap it with `foreign.Wrap`. It generates a wrapper that saves and restores the preserved registers `fn`'s effect declares clobbered, and the wrapper takes the conventional C effect:
+
+```go
+fn, err := foreign.New(address, sig, &effect) // effect lists the registers fn clobbers
+if err != nil { log.Fatal(err) }
+wrapped, wrapper, err := foreign.Wrap(fn)
+if err != nil { log.Fatal(err) }
+defer wrapper.Close() // keep it open while generated code can call it
+result, err := foreign.Call(b, wrapped, x)
+```
+
+`Wrap` returns `backend.ErrInvalidFunction` when the effect clobbers the stack pointer or a thread or global pointer, which no wrapper can restore, and on ppc64le when it clobbers VRSAVE. It returns `execution.ErrUnsupported` outside Linux on the six architectures. On 386, `foreign.Call` is unsupported, so call the wrapper's `EntryAddress` with `CallC`.
+
+`compile.PreflightCall(abi.CallSpec{...})` reports the argument and result locations and the conservative clobbers of a call before you lower anything:
+
+```go
+u64 := abi.Word{Kind: abi.WordUnsigned, Bits: 64}
+effect, err := compile.PreflightCall(abi.CallSpec{
+	Architecture: "amd64", Kind: abi.FunctionCall, ABI: abi.C,
+	Signature: abi.Signature{Params: []abi.Word{u64, u64}, Results: []abi.Word{u64}},
+})
+// effect.ArgumentRegisters == [RDI RSI], effect.ResultRegisters == [RAX]
+```
+
+## Call boundaries and signatures
+
+An `abi.Signature` lists the words at a call boundary, `Params` and `Results`, each an `abi.Word{Kind, Bits}`.
+
+| Kind | Meaning |
+| --- | --- |
+| `abi.WordUnsigned` (zero value) | An unsigned integer of 8, 16, 32 or 64 bits, or `abi.NativeWidth`. |
+| `abi.WordSigned` | A signed integer of those widths. |
+| `abi.WordFloat` | An IEEE binary32 or binary64 pattern that travels in a floating point register. |
+| `abi.WordPointer` | A Go pointer of the target's pointer width. C calls and C entry results reject it. |
+
+A 128-bit integer is two 64-bit `WordUnsigned` words, low first.
+
+`CallC`, `CallGo` and the `Param*` methods describe unsigned integer words. `Call(flavor, target, sig, args...)` takes any signature and returns one `Value` per result word. For example, calling libm's `fma`:
+
+```go
+f64 := abi.Word{Kind: abi.WordFloat, Bits: 64}
+r := b.Call(abi.C, fma, abi.Signature{
+	Params: []abi.Word{f64, f64, f64}, Results: []abi.Word{f64},
+}, x, y, z)
+```
+
+- At most 8 floating point words may be passed.
+- The words describe a prototyped callee. amd64 also sets `AL` for variadic ones; on riscv64, loong64 and ppc64le a variadic `double` is passed as a `WordUnsigned` word.
+- On 386, a C floating point result arrives in x87 `ST(0)`, whose load quiets a signaling NaN.
+- A C call returns one word, or on a 64-bit target a 128-bit integer's two 64-bit `WordUnsigned` halves. A Go call returns as many words as Go's register ABI does: up to the target's Go call argument count of integer words and 8 floating point words (9 words on 386).
+- A C boundary extends narrow `WordSigned` words as described above. Go boundaries extend nothing.
+
+### The entry's signature
+
+The entry's own signature is filled in as you declare parameters and results with `Param*` and `Results`. `ParamWord` and `Results` accept the same words, so an entry can be a `func(float64) float64`. A nil signature is derived as unsigned words of the IR widths.
+
+`Unit.Report().Signature()` and `execution.CodeOptions.Signature` carry it to execution. `Code.Call` and `CallPair` route `WordFloat` words through floating point registers, and `Code.Func` compares the Go function type's words with it, signedness included: an `int8` parameter needs a `WordSigned` word and a `uint8` one a `WordUnsigned` word. See [Calling generated code from Go](../calling-from-go.mdx#typed-go-functions-with-codefunc).
+
+## Tail calls
+
+`TailCallC(target, args...)` ends the current block with a tail call: it calls `target` through the C ABI as `CallC` does and returns the callee's result as the function's own. The callee reuses the caller's frame, so mutually tail-calling functions run in constant stack.
+
+- Tail calls require `Func.ABI` of `abi.C` in `ContextForeign` or `ContextExternal`. `ContextNative` and `ContextGoManaged` reject them with `compile.ErrUnsupported`.
+- Arguments must fit in the C argument registers, or lowering returns a `*compile.LimitError` of kind `compile.LimitArguments`.
+- On 386, where C arguments are stack words, the callee may take at most as many words as the function's own parameters, whose slots it reuses.
+- Floating point arguments are not supported.
+- Under `Func.Harden`, a tail call counts as control flow, so riscv64 and loong64 reject it.
+
+## Next
+
+[ABI and architecture configuration](./abi.mdx) describes contexts, stack policy and per-target details.

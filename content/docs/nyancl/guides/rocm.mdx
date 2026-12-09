@@ -1,0 +1,95 @@
+---
+title: ROCm
+description: Build with the rocm tag, select an AMD GPU through HIP, and see the runtime requirements on Linux, Windows and WSL.
+---
+
+The ROCm backend runs the same kernels, commands, prepared plans and tensor programs on an AMD GPU through HIP. It is opt-in, like [CUDA](./cuda.mdx): you build with a tag and name the device explicitly.
+
+## What you need
+
+- Linux on amd64 or arm64, or Windows on amd64.
+- The HIP runtime and HIPRTC, found at run time. The runtime must expose `hipGetDevicePropertiesR0600`.
+- Go 1.26 or newer, and the source layout from [Installation](../installation.mdx).
+
+The build needs no HIP SDK. NyanCL loads the runtime on demand with `purego`.
+
+| Platform | How the libraries are found |
+|---|---|
+| Linux | Make `libamdhip64` and `libhiprtc` visible to the dynamic loader. NyanCL tries versions 7 and 6, then the unversioned names. |
+| Windows | The HIP runtime comes from the system directory. Set `HIP_PATH` to the installed HIP SDK directory so that HIPRTC can be found. |
+
+## Run from the command line
+
+```sh
+echo '{"A":[1,2,3,4,5],"B":[10,20,30,40,50],"C":[0,0,0,0,0]}' |
+  CGO_ENABLED=0 go run -tags rocm,nyanjit_no_fakecgo ./cmd/nyancl -backend rocm -device 0 -n 5 testdata/add.cl
+go run -tags rocm ./cmd/nyancl -backend rocm -tensors testdata/mixed.cl < testdata/mixed.json
+```
+
+The first command prints `C = [11,22,33,44,55]`. The second runs a mixed-precision matrix product and prints the half-precision row `[22, 28]` in `C.Data` as base64: `gE0ATw==`. Without the `rocm` tag, the command reports `ROCm backend unavailable, build with -tags rocm on Linux amd64/arm64 or Windows amd64`.
+
+To include both GPU adapters in one build, use `-tags cuda,rocm`.
+
+## Select a device in Go
+
+```go
+import (
+    cl "github.com/nyanjit/nyancl"
+    "github.com/nyanjit/nyancl/gpu/rocm"
+)
+
+session, err := factory(cl.Topology{"gpu": rocm.Device{Device: 0}}, nil)
+if err != nil {
+    return err
+}
+defer session.Close()
+return session.Execute(ctx, cl.Command{
+    Kernel: cl.Kernel{Source: source, Grid: grid, Constants: constants},
+    Rows:   buffers,
+})
+```
+
+`rocm.Device{}` selects device 0. The command fields are the same as on the CPU. `rocm.Device` has the same preparation methods as `cuda.Device`. See [Prepared plans](./prepared-plans.mdx).
+
+## What the backend supports
+
+The GPU backends share a compiler for guarded uint work-items, uint pointwise operations and block reductions, contiguous FP32 expressions, masked numeric and predicate reductions, row softmax and tiled matrix products with optional bias and ReLU. Packed matrix products load low-precision operands on the GPU, and other operations use host conversion.
+
+- Each launch uses a private HIP stream, stages results until cleanup succeeds and restores the previously selected device.
+- Cancelling the context cannot stop a kernel that is already running.
+- Unsupported device kernels return a diagnostic. NyanCL never falls back to the CPU.
+- [Inline host launches](./inline-c.mdx) and explicit [block quantization](./typed-storage.mdx) require the CPU.
+
+### Native matrix instructions
+
+With `.precision = NATIVE` on `__dot`, ROCm uses WMMA instructions on `gfx1100` through `gfx1103`:
+
+| A and B format | ROCm on gfx1100 to gfx1103 |
+|---|---|
+| `half` | FP16 WMMA |
+| `bfloat16` | BF16 WMMA |
+| `fp8_e4m3fn`, `fp8_e5m2` | Expand to FP16 on the device, then FP16 WMMA |
+| `mxfp4` | FP16 WMMA on the E2M1 values, then scale each 32-element partial sum |
+| `nvfp4` | FP16 WMMA on the E2M1 values, then scale each 16-element partial sum |
+
+Native mode changes accumulation order and rounding. See [Native matrix instructions](./cuda.mdx#native-matrix-instructions) for the rules on matching formats, scale axes and global scales, which are the same. This command runs the native MXFP4 example:
+
+```sh
+go run -tags rocm ./cmd/nyancl -backend rocm -tensors testdata/native.cl < testdata/native.json
+```
+
+## WSL and Windows
+
+**GPU visible inside WSL.** Build the Linux `nyancl` binary with `-tags rocm`. Its compiler loads HIPRTC in the process, so no external `clang++` command and no Windows executable are needed. With ROCm 7.2.4, set `HSA_ENABLE_DXG_DETECTION=1` and make `librocdxg.so` visible to the loader.
+
+**GPU visible only to Windows, compiler in WSL.** Set `NYANCC_ROCM_WSL=1` in the Windows process. NyanCL then runs `/opt/rocm/llvm/bin/clang++` in the default WSL distribution to compile the generated HIP source for the selected GPU. Device buffers, launches and result transfers stay on Windows. For example, in PowerShell:
+
+```powershell
+$env:NYANCC_ROCM_WSL = '1'
+go build -tags rocm -o nyancl.exe ./cmd/nyancl
+Get-Content -Raw testdata/mixed.json | .\nyancl.exe -backend rocm -tensors testdata/mixed.cl
+```
+
+## Command-line cancellation
+
+The supervisor that forwards Ctrl-C to a worker process is used for CUDA only. See [Cancellation and interrupts](./cancellation.mdx).

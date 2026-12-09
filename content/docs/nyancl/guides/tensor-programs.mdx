@@ -1,0 +1,180 @@
+---
+title: Tensor programs
+description: Build a program of named tensors with the program package, prepare it once and run it with changing shapes and persistent state.
+---
+
+Use a **tensor program** when several computations share tensors or state. You declare each value once, refer to it by name, and publish only the results the caller needs. NyanCL checks all accesses before it chooses a schedule, fuses what it can, and keeps intermediate values off the host on a GPU.
+
+Programs are built with the `program` package and prepared on a session:
+
+```go
+import (
+    cl "github.com/nyanjit/nyancl"
+    p "github.com/nyanjit/nyancl/program"
+)
+```
+
+`Session.PrepareProgram(ctx, graph)` returns a `*cl.Prepared`, the same plan type that [Prepared plans](./prepared-plans.mdx) describes. `Run` takes a map of `cl.Tensor` values for the program's inputs and published outputs.
+
+## A first program
+
+This program projects a pair of rows and feeds the result through two independent copies of a running sum. Only the second sum is published. The sum is a reusable child graph, included twice with different input bindings.
+
+```go
+func prepare(ctx context.Context, s *cl.Session) (*cl.Prepared, error) {
+    var scan, g p.Graph
+    scan.Input("x", 2, 1)
+    scan.State("sum", 1)
+    scan.Scan("y", "sum", 2, p.Shape{1},
+        p.Add(p.Prev(), p.Get("x", p.Axis(0), p.Axis(1))))
+    scan.Publish("y")
+
+    g.Input("rows", 2, 2)
+    g.Parameter("weights", []float32{2, 1}, 2, 1)
+    g.Contract("projected", "rows", "weights", 2, 2, 1)
+    if err := g.Include("a.", scan, map[string]string{"x": "projected"}); err != nil {
+        return nil, err
+    }
+    if err := g.Include("b.", scan, map[string]string{"x": "a.y"}); err != nil {
+        return nil, err
+    }
+    g.Publish("b.y")
+    return s.PrepareProgram(ctx, g)
+}
+```
+
+Run it with dense FP32 tensors named `rows` and `b.y`:
+
+```go
+out := make([]byte, 8)
+err = plan.Run(ctx, map[string]cl.Tensor{
+    "rows": {Format: "float", Shape: []int{2, 2}, Data: fp32(1, 2, 3, 4)},
+    "b.y":  {Format: "float", Shape: []int{2, 1}, Data: out},
+})
+```
+
+For input rows `[1, 2]` and `[3, 4]` the projection is `[4, 10]`. The first scan produces `[4, 14]` and the second `[4, 18]`, so `out` holds `4` and `18`. The second call continues from the state left by the first, because each scan keeps its running sum. `plan.Reset(ctx)` restores the initial zero state, and `plan.ReadState(ctx, buffers)` copies state tensors out under the names `a.sum` and `b.sum`.
+
+Close the plan, or let the session close it.
+
+## The builder
+
+A `program.Graph` is built by calling methods. The zero value is ready to use.
+
+| Method | Declares |
+|---|---|
+| `Input(name, dims...)` | A tensor the caller supplies on each run. |
+| `Parameter(name, data, dims...)` | A fixed FP32 tensor. The builder snapshots `data`. |
+| `State(name, dims...)` | A tensor that persists between runs, starting at zero. |
+| `Indices(name, n, limit)` | A vector of integer indices below `limit`, for gather and scatter. |
+| `Map(name, shape, expr)` | One expression evaluated at every coordinate. |
+| `Sum(name, shape, n, expr)` | An ordered sum over `n` terms, folding from zero in increasing order. |
+| `Contract(name, a, b, m, k, n)` | A matrix product of `a` (m by k) and `b` (k by n). |
+| `Scan(name, state, rows, shape, expr)` | A recurrence over time, carrying `state` across rows and calls. |
+| `ScanSum`, `Iterate` | Variants of scan with a reduction or a private iteration. |
+| `ScatterSum`, `Partition` | Gather, scatter and stable sorting by index tables. |
+| `Include(prefix, child, inputs)` | Another graph, with its names prefixed and its inputs bound to values here. |
+| `Publish(names...)` | The values the caller receives. Everything else stays private. |
+| `Commit(state, next)` | Replace a state with a computed value at the end of a successful run. |
+
+Expressions are built from `Get(name, indices...)`, `Const`, `Prev` (the carried value inside a scan), arithmetic (`Add`, `Sub`, `Mul`, `Div`, `Sqrt`, `Exp`, `Log1p`), comparisons (`Greater`, `Equal`) and `Select`. Index helpers choose which element a `Get` reads: `Axis(i)` is the result coordinate, `Fold()` is the reduction index, and `At`, `Shift`, `Clamp`, `Group`, `Block`, `Window` and `Lookup` describe bounded and indirect accesses.
+
+Rules to keep in mind:
+
+- Intermediate values are dense FP32 of rank up to 16. An empty shape is a scalar.
+- Each state needs exactly one writer, either a `Scan` or an explicit `Commit`. A state name always reads the value committed by the previous run. Read the name of a computed replacement for a dependency within the same call.
+- All publications and state updates share one success boundary. A failed or cancelled run leaves your output tensors and the state unchanged.
+- Both arms of `Select` are evaluated, so both must be safe.
+- Writable tensors must not overlap any other binding.
+- After the first call to `Publish`, you can copy a `Graph` by value and extend each copy independently. Keep one writer per builder.
+
+Call `Graph.Schedule()` to see the dependencies, independent work and recognized contractions NyanCL found.
+
+## Independent dimensions
+
+A tensor program can leave sizes open. `Dim(slot)` returns a dimension symbol for slot 0 to 15, and `Rows` is the first one (`Dim(0)`). `Bound(symbol, capacity)` reserves the maximum extent. One prepared program then runs with any active size from one up to the capacity, and two symbols with equal capacities can take different values on every call.
+
+This matrix product keeps one plan across changes in `M`, `K` and `N`:
+
+```go
+m, k, n := p.Rows, p.Dim(1), p.Dim(2)
+var g p.Graph
+g.Bound(m, 16)
+g.Bound(k, 16)
+g.Bound(n, 16)
+g.Input("a", m, k)
+g.Input("b", k, n)
+g.Contract("product", "a", "b", m, k, n)
+g.Publish("product")
+plan, err := s.PrepareProgram(ctx, g)
+```
+
+Bind each tensor with its active shape and only its active elements:
+
+```go
+err = plan.Run(ctx, map[string]cl.Tensor{
+    "a":       {Format: "float", Shape: []int{2, 3}, Data: a},   // 2x3
+    "b":       {Format: "float", Shape: []int{3, 2}, Data: b},   // 3x2
+    "product": {Format: "float", Shape: []int{2, 2}, Data: out}, // 2x2
+})
+```
+
+Rules:
+
+- Every symbol you bound must appear in an input shape. A symbol that appears several times must have the same active length each time.
+- Zero, oversized and inconsistent sizes fail before anything runs.
+- Parameters and state keep fixed shapes. In a `Scan`, only the time dimension can vary.
+- Bindings use dense row-major strides computed from the active dimensions.
+- The plan reserves memory for the maximum shape, so choose capacities you actually need.
+
+`BoundRows(n)` is a shorthand for `Bound(Rows, n)`. It suits a batch that changes between calls. This graph processes successive chunks of a time series with one running state:
+
+```go
+var g p.Graph
+g.BoundRows(512)
+g.Input("x", p.Rows, 64)
+g.State("sum", 64)
+g.Scan("y", "sum", p.Rows, p.Shape{64},
+    p.Add(p.Prev(), p.Get("x", p.Axis(0), p.Axis(1))))
+g.Publish("y")
+```
+
+Bind `x` and `y` as `[T, 64]` for each run, where `T` is the number of rows in this chunk. With two columns instead of 64, chunks of 3 rows and then 1 row give running sums `[1 1 3 3 6 6]` and `[16 16]` for inputs of `1, 2, 3` and `10`.
+
+## Reusing bindings
+
+`Run` looks up each tensor by name and checks it on every call. For a tight loop with fixed storage there are cheaper entry points:
+
+| Method | Use |
+|---|---|
+| `BindProgram(ctx, tensors)` | Bind the storage once and get a function that runs the program. Update the *contents* of the slices between calls. |
+| `BindProgramPorts(ctx, names)` | Resolve the order of ports once, then call with a `[]cl.Tensor` in that order. Keep the order, because swapping two tensors of the same shape is not an error. |
+| `BindProgramLoop(ctx, bindings)` | Acquire the plan once for a sequence of very short calls, and use each output to choose the next input. |
+| `cl.CompileProgram(ctx, graph, tensors)` | A standalone CPU function for a stateless graph with fixed storage. It needs no session and has no `Close`. |
+
+A bound function snapshots the descriptors but keeps your original data slices. Replacing a map entry or reallocating a slice leaves the function bound to the old storage. It serializes with other calls on the same plan and advances the same state.
+
+This compiles a standalone function that squares every element of a 2 by 2 tensor:
+
+```go
+var g p.Graph
+g.Input("x", 2, 2)
+v := p.Get("x", p.Axis(0), p.Axis(1))
+g.Map("y", p.Shape{2, 2}, p.Mul(v, v))
+g.Publish("y")
+run, err := cl.CompileProgram(ctx, g, map[string]cl.Tensor{"x": x, "y": y})
+if err != nil {
+    return err
+}
+err = run(ctx) // y now holds the squares
+```
+
+Never overlap calls through the same function or its copies. For independent workers, compile separately with distinct outputs.
+
+## Where programs run
+
+A session with several eligible devices picks one for each prepared program. The program stays on that device for its lifetime. See [Sessions and placement](./sessions-and-placement.mdx). On a CUDA or ROCm device, independent map branches, their pointwise join and a trailing ordered reduction can be fused into one kernel, and only inputs and published outputs cross to the host.
+
+## Storage formats
+
+Programs can store inputs, parameters and published outputs in compact formats, with arithmetic still in FP32. See [Typed storage](./typed-storage.mdx).

@@ -1,0 +1,131 @@
+---
+title: Control flow
+description: Labels, blocks, branches, switches, variables and scopes in the NyanJIT Builder.
+---
+
+A function's control flow is a graph of blocks connected by labels. Values flow between blocks by dominance, and mutable state lives in variables. Scopes bound the lifetimes of both.
+
+## Labels and blocks
+
+The function starts in an implicit entry block. `NewLabel` reserves a label and may be called before or after entry instructions. The operations that move control are:
+
+| Operation | Effect |
+| --- | --- |
+| `Bind(label)` | Starts a new block at `label`. If the current block is still open and not empty, it gets an implicit jump to the label. |
+| `Jump(label)` | Ends the current block with an unconditional jump. |
+| `Branch(p, label)` | Continues at `label` when the [predicate](./arithmetic.mdx#predicates) `p` holds. Otherwise execution continues after the call, in a new block. |
+| `Switch(selector, cases, otherwise)` | Ends the block with a bounded multi-way jump. |
+| `Return(values...)` | Ends the block and the function. |
+
+A two-way branch is `Branch(p, a)` followed by `Jump(c)`, which lowers to one conditional branch. An empty `Predicate` makes `Branch` an unconditional jump. Labels take no parameters; to carry values from one block to another use dominance or a [`Var`](#variables).
+
+```go
+b := nyanjit.NewBuilder()
+x, y := b.ParamNative(), b.ParamNative()
+r := b.Var(y)
+pickX, done := b.NewLabel(), b.NewLabel()
+b.Branch(b.Compare(x, ir.BranchGreater, y), pickX)
+b.Jump(done)
+b.Bind(pickX)
+b.Set(r, x)  // x dominates this block
+b.Bind(done) // implicit edge from the open block
+b.Return(b.Get(r))
+program, err := b.Finish()
+```
+
+This is the signed `max(x, y)`. `x` and `y` are defined in the entry block, which dominates both arms.
+
+### Rules for labels
+
+- A label belongs to the Builder that created it and to the scope that was current at `NewLabel`. Edges may target only labels of the current scope. The zero `Label` is invalid, and a label of another Builder, including one from an earlier run of a generator, makes `Finish` fail with an error wrapping `compile.ErrInvalidFunction`.
+- A value is usable in every block its definition dominates, so it needs no plumbing through the blocks in between. `Finish` checks dominance and returns an `*ir.ValidationError` for a use that its definition does not dominate.
+- In a function with parameters, no edge may return to the entry block. A label bound before the first instruction is the entry label, so a loop that jumps back to it makes `Finish` fail. Read the parameters first, then bind the loop header.
+- Every label that a jump or branch targets must be bound before `Finish`.
+
+### Switch
+
+`Switch(selector, cases, otherwise)` continues at `cases[selector]` when `selector`, compared unsigned, is below `len(cases)`, and at `otherwise` for any other value. Labels may repeat. The selector is an unsigned scalar of at most 64 bits. Like `Jump`, `Switch` leaves no open block, so bind the next label.
+
+```go
+sel := b.ParamNative()
+zero, one, other := b.NewLabel(), b.NewLabel(), b.NewLabel()
+b.Switch(sel, []nyanjit.Label{zero, one, zero}, other)
+b.Bind(zero)
+b.Return(b.ConstNative(100))
+b.Bind(one)
+b.Return(b.ConstNative(200))
+b.Bind(other)
+b.Return(b.ConstNative(300))
+```
+
+Selectors 0 and 2 return 100, selector 1 returns 200, and anything else returns 300. Each case counts as one predicate node, so `Switch` and `Finish` report an error wrapping `compile.ErrBackendLimit` above `ir.MaxPredicateNodes` (16,384).
+
+There are no label addresses or computed jumps. A threaded interpreter dispatch is a `Switch` at the end of each handler.
+
+A dense switch becomes a jump table in both tiers, and otherwise a binary search on the run bounds. Hardened functions always use compare trees. `compile.Func.MinJumpTableRanges` and `MinValueTableCases` tune the choice. See [Switch lowering](../compiler/tuning.mdx#switch-lowering).
+
+### Branchless selection
+
+When both outcomes are cheap values, `Select(condition, ifTrue, ifFalse)` avoids a branch: it yields `ifTrue` when `condition` is nonzero. Together with `PredicateValue` (see [Arithmetic](./arithmetic.mdx#predicates)), `Select(b.PredicateValue(p, 64), x, y)` is a branchless select on any predicate. A select on one comparison compiles to a compare and `CMOVcc`, `CSEL` or `isel` where the target has one.
+
+## Variables
+
+A `Var` holds mutable state for the lifetime of its scope. It is the Builder's only way to carry loop state and to merge values that differ by path.
+
+| Operation | Effect |
+| --- | --- |
+| `Var(initial)` | Declares a variable with an initial value. Its type is the type of `initial`. |
+| `Get(v)` | Returns a snapshot of the current value. |
+| `Set(v, value)` | Replaces the stored value without changing earlier snapshots. `value` must have the variable's type. |
+
+A variable behaves as one home for its whole scope. Declare variables in their scope's entry sequence, before its first `Jump`, `Branch` or `Return`; a later declaration makes `Finish` fail.
+
+Vectors and masks can also live in variables: store a mask with `b.Var(m.Value())` and read it back with `b.Get(v).Mask()`.
+
+### Loops
+
+A loop that sums 1 through `n`:
+
+```go
+b := nyanjit.NewBuilder()
+n := b.ParamNative()
+acc, i := b.Var(b.ConstNative(0)), b.Var(n)
+loop, done := b.NewLabel(), b.NewLabel()
+b.Bind(loop)
+b.Branch(b.IsZero(b.Get(i)), done) // false falls through to the body
+b.Set(acc, b.Add(b.Get(acc), b.Get(i)))
+b.Set(i, b.Sub(b.Get(i), b.ConstNative(1)))
+b.Jump(loop)
+b.Bind(done)
+b.Return(b.Get(acc))
+program, err := b.Finish()
+```
+
+`Bind(loop)` supplies an implicit edge from the entry code to the loop header, so no initial `Jump(loop)` is needed. `code.Call(10)` returns `55`.
+
+### Snapshots
+
+`Get` returns the value at that moment. Setting the variable later does not change earlier snapshots:
+
+```go
+x := b.ParamNative()
+v := b.Var(x)
+before := b.Get(v)
+b.Set(v, b.Add(before, b.ConstNative(7)))
+b.Return(b.Add(before, b.Get(v))) // 2*x + 7
+```
+
+### Where variables live
+
+Lowering gives each variable a home in a register or a spill slot for its scope's lifetime. That home is an implementation detail, but a few consequences are worth knowing:
+
+- A variable behaves as a single storage location, so there are no phi nodes to manage and no limit on how many blocks assign it.
+- `compile.Func.SkipDeadVarInitializers` lets the baseline engine skip an initial value that nothing reads before the variable is set. It is off by default, so every initial value is written and a frame holds no stale data from earlier code.
+
+## Scopes
+
+`Enter` and `Leave` bound the lifetimes of values, variables and labels, and `Enter(builder.AsyncSafe)` marks code the Go runtime may preempt. They have [their own page](./scopes.mdx).
+
+## Next
+
+[Arithmetic](./arithmetic.mdx) covers predicates and operations.

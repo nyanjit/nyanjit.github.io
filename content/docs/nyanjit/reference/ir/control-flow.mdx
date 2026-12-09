@@ -1,0 +1,104 @@
+---
+title: Blocks and control flow
+description: Labels, segments, terminators, label parameters and the dominance rule that governs value use across blocks.
+---
+
+## Structure
+
+`Control` describes labeled control flow.
+
+| Field | Meaning |
+|---|---|
+| `Labels` | One entry per label, each `true`. |
+| `LabelScopes` | The scope each label belongs to. |
+| `Params` | Each label's parameter count. |
+| `ParamBits` | Each label's parameter widths, of 8, 16, 32 or 64. `len(ParamBits[l]) == Params[l]`. |
+| `ParamTypes` | Optional, but either empty or present for every label. Full parameter types, including vectors and masks. Each must agree with `ParamBits`, which holds 64 for a mask. |
+| `Steps` | The program's layout, in order. |
+
+Each `ControlStep` is either a label or a segment.
+
+**A label step** (`IsLabel`) binds `Label` at the current position. Its other fields must be zero or empty, except `To` and `Other`, which may be `-1`.
+
+**A segment step** covers instructions `[Start, End)` and scope exits `[LeaveStart, LeaveEnd)`, then ends with a terminator.
+
+- Segments are contiguous: the first starts at 0, each starts where the previous ended, and together they cover every instruction and every `ScopeExit`.
+- Every segment follows at least one label step, and several labels may precede the same segment. Such labels name one block, so they must declare the same parameters.
+- Every label is bound exactly once.
+
+## Terminators
+
+| `Term` | Fields used | Meaning |
+|---|---|---|
+| `TermJump` | `To`, `Args` | Continue at label `To`, passing `Args`. |
+| `TermBranch` | `Predicate`, `Values`, `Result`, `To`/`Args`, `Other`/`OtherArgs` | If the [predicate](./predicates.mdx) holds, continue at `To` with `Args`. Otherwise continue at `Other` with `OtherArgs`. |
+| `TermAccess` | `To`/`Args`, `Other`/`OtherArgs` | The segment's last instruction is a load or store (see [Faulting accesses](./memory.mdx#faulting-accesses)). Continue at `To` with `Args` when it completes, and at `Other` with `OtherArgs` when it faults and the program's signal handler resumes the function at its fault target. The fault edge leaves before the access, so `OtherArgs` cannot pass the access's value. `To`'s block has no other incoming edge and is not the entry, `To` differs from `Other`, `Predicate` and `Values` are empty, and `Result` is 0 or -1. |
+| `TermReturn` | `Result`, optional `ResultParts` | Return the scalar value `Result`, or the values `ResultParts` (2 to 32 scalars of at most 64 bits, `ResultParts[0] == Result`): a 128-bit result's `[low, high]` halves, or a Go-ABI function's results. |
+| `TermTailCall` | `Args` | Call the native address `Args[0]` with `Args[1:]` through the C ABI, as `OpCallC` does, and return the callee's integer result as the function's own. The callee reuses the caller's frame. `Args[0]` is a 32- or 64-bit scalar and each argument a scalar of at most 64 bits. `Result` is ignored. A program with a tail call returns scalars, never `ResultParts`. |
+| `TermSwitch` | `Selector`, `Cases`, `To`, `Args` | Continue at `Cases[Selector]` when `Selector` is below `len(Cases)`, and at `To` otherwise. Every edge passes `Args`. |
+| `TermResume` | `Args` | Resume the record at `Args[0]` with the value `Args[1]` and the key `Args[2]` (see [Checkpoints](./runtime-operations.mdx#checkpoints)): its `OpCheckpoint` returns again, or its `OpCheckpointStart` entry is called. It never falls through. `Args` holds exactly these three native-width scalars, the key is not an `OpConst`, and `Result` is 0 or -1. |
+
+Fields a terminator does not use must be empty. Unused label fields must be 0 or -1. `Result` is ignored on jumps. Every return of a program returns as many values.
+
+### Switch
+
+`TermSwitch` is a dense, bounded table, like Wasm's `br_table`. There are no label addresses or computed jumps.
+
+- `Selector` is a step value (see [The dominance rule](#the-dominance-rule)), a scalar of at most 64 bits, compared unsigned on its zero-extended register image, so a narrow selector needs no extension.
+- `Cases` holds at least one label, and labels may repeat. An empty switch is a `TermJump`.
+- `To` (the default) and every case receive `Args`, so their parameter types must be identical.
+- `Other`, `OtherArgs`, `Predicate`, `Values` and `ResultParts` must be empty, and `Result` 0 or -1. Other terminators leave `Selector` 0 and `Cases` empty.
+- Each case counts as one predicate node (see [Size limit](./predicates.mdx#size-limit)).
+
+Lowering coalesces runs of equal targets, sends selectors at or above `len(Cases)` to the default with one comparison, and picks the case with a binary search on the run bounds.
+
+Both the baseline engine and the SSA pipeline use a jump table instead under the conditions on [Switch lowering](../../compiler/tuning.mdx#switch-lowering), which also describes the `compile.Func` settings `MinJumpTableRanges` and `MinValueTableCases`. The table's index is clamped to `len(Cases)` without a branch, so even a mispredicted bounds check reads an entry of the table, and the last entry is the default. The table follows the indirect jump in the code. It is data, never executed, and no asynchronous preemption point. Hardened functions (`compile.Func.Harden`) always use compare trees, so their code has no indirect jump.
+
+### No implicit fallthrough
+
+The IR has no implicit fallthrough: every edge names its label. Step order is the code layout, and the emitter drops a jump to the next block. The Builder's implicit edges, `Bind` after open code and the false edge of `Branch`, become explicit steps. A Builder `Branch(p, a)` followed directly by `Jump(c)` becomes one `TermBranch` step with `To == a` and `Other == c`.
+
+## Blocks
+
+A block is a segment together with the label steps that precede it. The entry block is the first segment, and the first step's label is the entry label.
+
+Edges come from `TermJump` (`To`), `TermBranch` and `TermAccess` (`To` and `Other`) and `TermSwitch` (`To` and each of `Cases`). `TermReturn`, `TermTailCall` and `TermResume` have none.
+
+## Label parameters
+
+Label parameters are SSA block parameters. A label with `Params[l] > 0` receives, along every incoming edge, exactly `Params[l]` arguments. Each argument's type must equal the parameter's type: `ParamTypes[l][i]`, or `Scalar(ParamBits[l][i])`. Inside the block, `OpLabelParam` with `Imm == i` reads parameter `i`. Its type must equal the parameter's type, and for a mask parameter `Bits` is 64. Phis map directly onto label parameters.
+
+Label parameters belong to raw IR (`ProgramBuilder`, or a `Program` filled in directly) and to lowering, which adds them to carry cross-block values (see below). The Builder's labels take no parameters. Its only parameterized label is the private in-bounds continuation of `IndexedAddress` and `Data.Index`, which receives the checked base and index on its one edge so that a hardened bounds check can clamp the index.
+
+Three rules apply:
+
+- The entry label takes no parameters.
+- A block with parameters needs at least one incoming edge, to any of its labels.
+- In a function with entry parameters (any `OpParam`), no edge enters the entry block: its `OpParam`s read the arguments as passed. A loop that starts at the top of the function needs its own header label after the entry block.
+
+## Scope boundaries
+
+When the program has Vars, every edge's target label must belong to the scope active at the end of the jumping segment (`LabelScopes[l] == ScopeAt(step.End)`), so a branch cannot cross a scope boundary. Programs without Vars do not check `LabelScopes`. See [Scopes and variables](./scopes-and-variables.mdx).
+
+## The dominance rule
+
+Values cross blocks by dominance.
+
+- **Same block.** A value may be used in the block that defines it, after its definition.
+- **Other blocks.** A value may be used in any other block that its defining block dominates, provided the value's index is lower than the use's position.
+  - A block D dominates a block U when every path from the entry to U passes through D.
+  - Because definitions precede uses in instruction order, a front end lays blocks out so that dominators come first. Reverse postorder does this.
+- **Unreachable blocks.** Blocks unreachable from the entry are dominated by every block, so they may use any earlier value.
+- **Where it applies.** The rule covers every value reference:
+  - instruction operands;
+  - call and scope `Args`;
+  - Var `Initial` values;
+  - a step's `Values`, `Args`, `OtherArgs`, `Result`, `ResultParts` and `Selector`;
+  - predicate operands;
+  - scope `Exports`.
+- **Faulting accesses.** The value of the access that ends a `TermAccess` segment is defined on its normal edge only, as if at the start of `To`'s block, which that edge alone enters. It may be used in `To`'s block and in the blocks `To`'s block dominates, never on the fault edge or in the handler, even where the access's block dominates the handler.
+- **Merges.** A value defined in one arm of a branch does not dominate the merge block. Keep it in a Var, or, in raw IR, pass it as a label argument.
+- **Allowed shapes.** Irreducible control flow (loops with several entries) is supported, and so are critical edges: a `TermBranch` whose edges both pass arguments. Block parameters and dominance-scoped values mix freely, because a label parameter is itself a value defined in its block.
+- **Lowering.** Lowering passes cross-block values through internal label parameters. It computes where each such value is live and appends a parameter for it to every block that needs it. Programs without cross-block uses lower exactly as they did before this rule. In an unreachable block, references to values from other blocks, and the arguments it would pass along its edges, become zero values of the right type, and that code never runs. `Unit.RegisterScopes` still reports source value IDs.
+
+`Analysis.Dominates(a, b)` answers the same question for any two instructions.

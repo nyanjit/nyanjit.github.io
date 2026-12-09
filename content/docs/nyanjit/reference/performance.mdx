@@ -1,0 +1,103 @@
+---
+title: Performance
+description: Compile-time behavior, buffer reuse, compile-time measurements, and comparisons with sljit, TPDE and Cranelift.
+---
+
+## Compile-time scaling
+
+NyanJIT's continuous integration runs compile-time scaling gates for the workloads in `instrument/workload`. These bound growth for the tested shapes and sizes. Large programs can exceed scratch-retention budgets and regrow buffers on each compilation.
+
+As a rule of thumb, compile time and memory grow with program size, roughly a kilobyte per lowered instruction. Bound the IR you accept from end users (see [Safety and trust model](./safety.mdx#embedding-checklist)).
+
+## Reusing a Target
+
+A shared `compile.Target` reuses compilation buffers across lowerings and goroutines. `compile.NewTarget` returns the same `Target` for equal specs, so repeated compilation benefits without extra work. Each lowering leases private scratch storage from its target's pool, and lazy outputs own their storage.
+
+The pool bounds what it keeps:
+
+- It drops pointer-bearing machine buffers over 1 MiB individually.
+- It applies retention budgets of 32 MiB per entry and 4 MiB per remaining buffer.
+- When an earlier lowering within the last 16 also needed machine or selection buffers over 1 MiB, the demand recurs. Those buffers stay, bounded only by the 32 MiB entry budget, so a repeated large lowering reuses its instruction streams instead of regrowing them.
+- While retained scratch exceeds 256 KiB, its recent high-water mark decays by one sixteenth per compile, and oversized slice buffers are discarded individually.
+
+This preserves reuse across alternating large and tiny programs while shedding excess capacity after sustained smaller workloads. The Go garbage collector may discard pooled storage at any collection, so reuse is an optimization rather than a lifetime guarantee. Runtime unwind tables are generated only for managed templates.
+
+Without `Harden`, the same program and function settings give identical output whether a Target is fresh or warm, and with or without concurrent use.
+
+## Optimized Stream compilation
+
+An optimized-tier [Stream](../compiler/lowering.mdx#streams), which a Builder bound with `NewBuilderFor` uses, keeps a compact copy of the function while the baseline engine lowers it, so that it can still fall back to the SSA pipeline. The cost of that copy depends on the workload.
+
+The repository's measurements are from one Linux arm64 core with Go 1.27.4:
+
+- Across the seven jitbench kernels at both integer widths, optimized Stream compilation (Builder creation through `Lower`) took 11.5% less time than before three shared-engine changes (the compact recording, shared immutable options and a one-word liveness case), and baseline compilation 1.4% less.
+- Replaying 158 scalar functions at the optimized tier took 26.3% less time and allocated 4.06 MB per pass instead of 13.28 MB.
+- A replay of 166 functions with their usual tier choices took 2.84 ms in both builds.
+- A test that forced every function through the late fallback to the SSA pipeline took 1.9% longer to compile, because it pays for both the recording and its expansion.
+
+These figures cover compiler work only and say nothing about the speed of the generated code. If you know a function will take the SSA pipeline, or you need the lowest compile latency, use `TierBaseline`; see [tiers](../compiler/tiers.mdx).
+
+## Nested loops
+
+Compile time for deeply nested loops grows a little faster than linearly. On one Linux arm64 core, compiling the `nested-loops` workload at depth 1,600 took about 3.7 ms, down from about 49.5 ms before the loop analysis and alignment work. Fitted growth per doubling of depth fell from 3.67 times to about 2.2 times over depths 200 to 1,600. The test uses prebuilt IR and excludes executable mapping. Liveness storage still grows with both the block count and the number of variable parts.
+
+## Foreign callbacks
+
+A Go to C to Go round trip through `execution.CallForeign` with an identity-plus-one callback took 75.7 ns with no allocations on Linux/arm64 (Cortex-X925, Go 1.27.4, `CGO_ENABLED=0`, `GOMAXPROCS=1`, median of five 500 ms runs), with registration outside the timed loop. Measure on your own hardware before relying on the figure.
+
+## Comparison with other JIT compilers
+
+The harnesses in `instrument/jitbench` build the same kernels with each engine's own API and check that they return the same results. `instrument/jitbench/run.sh` runs them all and prints tables like the ones below.
+
+### What was measured
+
+- **Machine.** One Arm Cortex-X925 core under Linux, with one kernel per process.
+- **Engines.** NyanJIT (baseline and optimized tiers; see [Compiler tiers](../compiler/tiers.mdx)), sljit at revision `39c508d`, TPDE-LLVM at revision `9779acf` with LLVM 19 IR, and Cranelift 0.137 (in its `speed` and `none` single-pass configurations).
+- **Compile** is the time from IR construction through finished machine code. For TPDE and Cranelift it includes building their IR. For NyanJIT it ends at `Lower`. Building the Template adds 0.3 to 0.4 µs at the baseline tier.
+- **Excluded.** Mapping the code executable is not included. It costs about 5 µs per small function for NyanJIT, 7 µs for TPDE and 8 µs for Cranelift. sljit's figure includes allocation from its own reused executable pool.
+- **Timing method.** Each figure is the median of 7 rounds of a 300 ms budget, divided by the number of compiles in the round. Run time is the best of several calls of a function compiled again after the timing loop.
+
+### Kernels
+
+| Kernel | What it does |
+|---|---|
+| `tiny` | One addition and a return |
+| `chain1000` | 4,000 straight-line integer operations (multiply, shift, xor, add) |
+| `loop` | A counted loop of 10M iterations with one accumulator |
+| `pressure` | A loop that updates 16 accumulators, 1M iterations |
+| `collatz` | Nested loops with data-dependent branches |
+| `fp` | A degree-8 float polynomial and a float compare per iteration, 1M iterations |
+
+### Compile time
+
+Compile time in µs:
+
+| Kernel | NyanJIT baseline | NyanJIT optimized | sljit | TPDE | Cranelift (`speed`) | Cranelift (`none`, single-pass) |
+|---|---|---|---|---|---|---|
+| `tiny` | 1.59 | 2.06 | 0.52 | 1.01 | 6.81 | 4.07 |
+| `chain1000` | 224 | 355 | 46.0 | 331 | 3,179 | 1,293 |
+| `loop` | 4.08 | 6.54 | 0.64 | 2.02 | 15.8 | 8.50 |
+| `pressure` | 11.6 | 20.1 | 1.27 | 7.58 | 63.5 | 28.7 |
+| `collatz` | 6.38 | 11.4 | 0.79 | 2.96 | 24.1 | 13.2 |
+| `fp` | 9.35 | 13.5 | 1.01 | 4.14 | 34.3 | 17.6 |
+
+### Run time
+
+Run time in ms:
+
+| Kernel | NyanJIT baseline | NyanJIT optimized | sljit | TPDE | Cranelift (`speed`) | Cranelift (`none`, single-pass) |
+|---|---|---|---|---|---|---|
+| `loop` | 2.59 | 2.61 | 3.41 | 17.6 | 3.20 | 31.8 |
+| `pressure` | 1.29 | 1.29 | 1.29 | 3.78 | 1.27 | 6.04 |
+| `collatz` | 9.01 | 9.01 | 9.28 | 24.2 | 9.28 | 38.9 |
+| `fp` | 1.37 | 1.38 | 1.42 | 3.20 | 1.65 | 4.62 |
+
+### Reading the results
+
+- sljit is a macro assembler: the caller assigns registers, so it compiles 3 to 9 times faster than the NyanJIT baseline tier, and its code is comparable.
+- The baseline tier compiles 1.5 to 2.3 times slower than TPDE on the small kernels and faster on `chain1000`. On these kernels, the baseline tier's code runs 2.3 to 6.8 times faster than TPDE's code.
+- The baseline tier's code is within 2% of Cranelift's `speed` configuration on `pressure` and faster on the others.
+- The TPDE column uses LLVM IR in SSA form, which compiled as fast (within 1% on `tiny`) or faster and produced faster code than the `alloca` form in this test.
+- The optimized tier lowers these kernels with the baseline engine. It compiles 2.1 to 9.0 times faster than Cranelift's `speed` configuration, with similar run time, and 1.3 to 1.8 times slower than the baseline tier, because a Builder bound to it also records the function, for the SSA pipeline it falls back to, and checks every IR rule.
+
+These numbers come from one core and a small set of kernels. Treat them as an indication of where each engine sits, not as a prediction for your workload. Run the harnesses on your own hardware before drawing conclusions.

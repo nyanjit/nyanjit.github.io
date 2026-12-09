@@ -1,0 +1,124 @@
+---
+title: CPU profiles
+description: How a target declares an ISA level and extensions, how the host CPU is detected, and how profiles affect lowering.
+---
+
+`compile.TargetSpec.CPU` declares an ISA level and optional extensions. `compile.NewTarget` normalizes the profile once per target, and lowering reports it in `EmissionReport.CPU`.
+
+`TargetSpec.CPU` is an `abi.CPUProfile{Level string, Extensions []string}`. An empty `Level` selects the target baseline.
+
+| Architecture | Baseline | Other levels | Optional extensions used or recognized |
+|---|---|---|---|
+| amd64 | `x86-64-v1` | `x86-64-v2`, `x86-64-v3`, `x86-64-v4` | `bmi1`, `bmi2`, `lzcnt`, `popcnt`, `fma`, `pclmulqdq`, `sha`, AVX families |
+| 386 | `i686` + SSE2 | none | `bmi1`, `bmi2`, `lzcnt`, `popcnt`, `pclmulqdq`; explicit `sse2` accepted |
+| arm64 | `armv8.0-a` | none | `lse`, `pmull`, `crc32`, `sha1`, `sha2`, `sve`, `sve2` |
+| riscv64 | `rv64gc` | `rva20u64`, `rva22u64`, `rva23u64` | `zba`, `zbb`, `zbs`, `v` and profile mandates |
+| loong64 | `la64v1.0` | none | `lsx` (128-bit integer SIMD), `lasx` (implies `lsx`; no 256-bit lowering) |
+| ppc64le | `power8` | `power9`, `power10` | `vsx`, `maddld`, `ca32` |
+
+## Selecting a profile
+
+An explicit `Architecture` with an empty CPU profile selects that architecture's baseline. Text emission never detects the CPU of a different architecture.
+
+An implicit host architecture with an empty profile (`TargetSpec.Architecture` empty) uses verified host features. PowerPC keeps its POWER8 default.
+
+```go
+spec := compile.TargetSpec{
+    Architecture: "arm64",
+    CPU:          abi.CPUProfile{Extensions: []string{"lse"}},
+}
+```
+
+Explicit native profiles are checked before executable allocation. Unverified requirements produce `compile.ErrCPUUnsupported`. For compatibility, these errors also match `compile.ErrBackendLimit` through `errors.Is`, without using its generic backend-limit message.
+
+`ContextExternal` units are not checked against the host at all: their templates encode for any profile valid for the target.
+
+## Host detection
+
+`cpuprofile.Host()` (package `github.com/nyanjit/nyanjit/backend/cpuprofile`) exposes the same conservative discovery result, detached from internal state.
+
+Discovery uses process-enabled feature bits from `x/sys/cpu`, CPUID on x86, and Linux auxiliary-vector capabilities on POWER and LoongArch.
+
+- **LoongArch** uses the LSX and LASX HWCAP bits. Failed discovery leaves an extension-free `la64v1.0` profile. LASX implies LSX, and native integer SIMD uses 128-bit LSX instructions, including when LASX is available.
+- **RISC-V** discovery does not infer full RVA conformance from Zbb or V, because reservation-set, cache-block and memory-access guarantees are not all exposed by the kernel. Use `rv64gc` plus verified extensions for native execution when full RVA mandates cannot be verified. RVA text profiles include the existing Go RV64GC requirement for instruction-fetch synchronization.
+- Failed discovery keeps the scalar baseline.
+
+Profile definitions follow the [x86-64 psABI](https://gitlab.com/x86-psABIs/x86-64-ABI) and the ratified RISC-V [RVA20/22](https://github.com/riscv/riscv-profiles/blob/main/src/profiles.adoc) and [RVA23](https://github.com/riscv/riscv-profiles/blob/main/src/rva23-profile.adoc) specifications. A profile enables instruction selection. It is not a benchmark or a hardware certification claim.
+
+## Vector policy
+
+`TargetSpec.Vectors` controls SIMD legalization separately from the CPU profile.
+
+| Policy | Meaning |
+|---|---|
+| `compile.VectorsAuto()` (the zero value) | Enables supported SIMD from the resolved CPU. |
+| `compile.VectorsOff()` | Forces scalar SIMD legalization. |
+| `compile.VectorsRequire("pclmulqdq")`, `VectorsRequire("lsx")` and so on | Requires the named extensions, which become part of the CPU contract. `NewTarget` fails with `ErrCPUUnsupported` when an explicit CPU profile lacks them, and native templates fail when the host does. |
+
+Enabling SVE, V or AVX-512 does not claim a native vector lowering that is not implemented. `Target.Vectors()` reports the implemented 128-bit SSE2, NEON or LSX baseline, or scalar lowering. See [Vectors and masks](./ir/vectors.mdx).
+
+## Extension implications
+
+- AVX-512 extensions imply AVX512F. AVX512F, AVX2, FMA and F16C imply AVX. AVX implies XSAVE, with native execution still checked against process-enabled capabilities.
+- Profiles are normalized once when each amd64 target or emitter is created, and size and flag queries reuse that detached profile.
+- Native POWER profiles check the minimum CPU level as well as extensions, so POWER9 cannot accept POWER10. `maddld` and `ca32` require an explicit POWER9-or-newer level. They are rejected with POWER8, including its default profile.
+- An explicit `power10` profile selects `brd` for 64-bit byte reversal and `brw`/`brh` plus a zero-extension mask for 32-bit and 16-bit values in both compiler tiers. POWER8 and POWER9 use rotate and insert sequences.
+
+## FMA on amd64
+
+Request FMA on amd64 with `CPU.Extensions: []string{"fma"}`. Native compilation checks it against the host like any other extension. An explicit amd64 target without it uses baseline instructions. There is no FMA on 386.
+
+## Population count
+
+`OpOnesCount` uses the target's native sequence where the profile allows:
+
+| Target | Sequence |
+|---|---|
+| amd64, 386 | `POPCNT` with `popcnt` (amd64 `x86-64-v2` and up) |
+| riscv64 | Zbb `cpop`/`cpopw` with `zbb` |
+| ppc64le | `popcntd`/`popcntw` on every level |
+| arm64 | AdvSIMD `cnt` + `addv` on every profile |
+| loong64 | LSX `vpcnt.d` when vector lowering uses LSX (`VectorsOff()` disables it) |
+
+Other profiles count inline.
+
+## arm64 LSE atomics
+
+Both tiers select LSE atomic forms when the resolved profile contains `lse`:
+
+```go
+spec := compile.TargetSpec{
+    Architecture: "arm64",
+    CPU:          abi.CPUProfile{Extensions: []string{"lse"}},
+}
+```
+
+An explicit arm64 target with an empty profile uses ARMv8.0 exclusive loops. An implicit host target selects LSE when verified host discovery reports it. Loads and stores remain `LDAR`/`STLR`, and read-modify-write operations use the AL forms of `LDADD`, `LDCLR`, `LDSET`, `LDEOR`, `SWP` and `CAS`. All four widths (8, 16, 32, 64) keep sequentially consistent ordering and return zero-extended old values. LSE instructions preserve `NZCV`. `AND` and `CAS` use two instructions, and the other LSE atomic operations use one.
+
+## Cryptographic extensions
+
+The CRC32C and SHA intrinsics of `Builder.Intrinsic` report the features they need, and `ID.Native` says whether the specified CPU has them:
+
+| Feature | Functions |
+|---|---|
+| amd64 `sse4.2` or arm64 `crc32` | CRC32C |
+| amd64 `sha` | SHA-1 and SHA-256 message and round primitives |
+| arm64 `sha1`, `sha2` | The matching SHA-1 and SHA-256 primitives |
+
+CPU profiles and `Report().CPU()` describe these features in every build. Lowering the functions needs a build with `-tags nyanjit_crypto`; without the tag, `compile.Lower` returns an error that names the tag and matches `compile.ErrUnsupported`. With the tag, a CPU that lacks the feature gets a portable expansion in integer instructions, which can be much larger. See the [intrinsic reference](https://github.com/nyanjit/nyanjit/blob/main/docs/intrinsics.md) for operand types and fallbacks.
+
+## 386 and SSE2
+
+386 requires SSE2 for every generated function. The profile level remains `i686`, and explicit `sse2` is accepted for compatibility.
+
+- Scalar FP32 and FP64 arithmetic uses SSE2, never x87 or softfloat.
+- Missing or failed SSE2 discovery rejects native compilation with `compile.ErrCPUUnsupported`, including integer functions.
+- Cross-target assembly uses the declared baseline without host probing.
+- FMA is not enabled, including with multiply-add contraction hints.
+- Native packed SSE2 integer SIMD is enabled by default. Optional `pclmulqdq` is accepted in CPU profiles or `VectorsRequire` and implies SSE2. `VectorsOff()` forces scalar vector lowering.
+
+## LoongArch LSX
+
+`la64v1.0` does not mandate LSX. With `VectorsAuto()`, the resolved profile controls native SIMD: an implicit host target uses HWCAP discovery, while an explicit baseline target retains scalar lanes. `VectorsOff()` forces scalar legalization even when the CPU has LSX.
+
+`VectorsRequire("lsx")` enables 128-bit integer lowering and adds the CPU requirement when the CPU is unspecified. An explicitly supplied CPU profile without that extension returns `ErrCPUUnsupported`. `lasx` implies `lsx`, and legalization still emits 128-bit LSX pieces, with 256-bit and 512-bit values split. Carryless multiplication remains scalarized. LASX instructions are not emitted.

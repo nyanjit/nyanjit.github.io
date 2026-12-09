@@ -1,0 +1,154 @@
+---
+title: CUDA
+description: Build with the cuda tag, select an NVIDIA device from Go or the command line, and see which kernels and formats the CUDA backend supports.
+---
+
+The CUDA backend runs the same kernels, commands, prepared plans and tensor programs on an NVIDIA GPU. It is opt-in: you build with a tag and name the device explicitly.
+
+## What you need
+
+- Linux on amd64 or arm64.
+- An NVIDIA driver that provides `libcuda.so.1`, and a GPU with compute capability 7.5 or newer that supports the PTX version your NVRTC emits.
+- NVRTC, NVIDIA's runtime compiler library, for kernels that NyanCL compiles from generated CUDA C. The loader tries `libnvrtc.so.13`, then `libnvrtc.so.12`, then `libnvrtc.so`.
+- Go 1.26 or newer, and the source layout from [Installation](../installation.mdx).
+
+The build needs no NVIDIA headers and no link-time CUDA libraries. NyanCL loads the driver and NVRTC on demand with `purego`. Some kernels, such as grouped ordered sums, emit PTX directly. The default PTX target is `compute_75`, and the native matrix kernels pick a newer target.
+
+## Run from the command line
+
+Build or run with `-tags cuda`, and pick the backend and device:
+
+```sh
+echo '{"A":[1,2,3,4,5],"B":[10,20,30,40,50],"C":[0,0,0,0,0]}' |
+  CGO_ENABLED=0 go run -tags cuda,nyanjit_no_fakecgo ./cmd/nyancl -backend cuda -device 0 -n 5 testdata/add.cl
+```
+
+```text
+{"A":[1,2,3,4,5],"B":[10,20,30,40,50],"C":[11,22,33,44,55]}
+```
+
+Use `-backend cuda` with `-fp32` or `-tensors` for the floating-point modes. An out-of-range ordinal is an error and leaves your buffers unchanged: for device 7 on a one-GPU machine you get `nyancl: cl: CUDA cuDeviceGet: CUDA_ERROR_INVALID_DEVICE (101)`.
+
+`-device` requires `-backend cuda` or `-backend rocm`. See the [CLI reference](../reference/cli.mdx). On Unix, the CUDA command runs under a small supervisor that forwards Ctrl-C. See [Cancellation and interrupts](./cancellation.mdx).
+
+## Select a device in Go
+
+Import the `cuda` package and put a `cuda.Device` into the topology under a name of your choice:
+
+```go
+import (
+    cl "github.com/nyanjit/nyancl"
+    "github.com/nyanjit/nyancl/gpu/cuda"
+)
+
+session, err := factory(cl.Topology{"gpu": cuda.Device{Device: 0}}, nil)
+if err != nil {
+    return err
+}
+defer session.Close()
+return session.Execute(ctx, cl.Command{
+    Kernel: cl.Kernel{Source: source}, Count: n, Uint: buffers,
+})
+```
+
+`cuda.Device{}` selects device 0. Without the `cuda` build tag the package still compiles, but the device returns an error such as `CUDA backend unavailable, build with -tags cuda on Linux amd64 or arm64`. NyanCL never falls back to the CPU.
+
+`cuda.Device` also has methods for preparing work directly on the device: `Prepare`, `PrepareGraph`, `PrepareStatefulGraph`, `PrepareLoop` and `PrepareProgram`. You can reach the same plans through a session with `Session.Prepare` and `Session.PrepareProgram`. See [Prepared plans](./prepared-plans.mdx).
+
+To put the CPU and the GPU in one session and choose between them, see [Sessions and placement](./sessions-and-placement.mdx).
+
+## What the backend supports
+
+| Binding field | Supported computation |
+|---|---|
+| `Command.Uint` | Guarded uint work-items, uint tensor expressions and all six uint block reductions. |
+| `Command.Rows` | Contiguous pointwise expressions, masked numeric and predicate reductions along either axis or across a tile, row softmax, single-head causal attention and recognized tiled matrix products, including bias and ReLU. |
+| `Command.Tensors` | Packed matrix products, optional native matrix instructions, and the other floating-point kernels with conversion on the host. |
+
+Behaviour of a one-shot call:
+
+- Each non-empty dispatch uses a private context and copies inputs and results. Device allocations are released after the call.
+- The host commits results only after a successful launch, synchronization, copy-back and cleanup.
+- Strict matrix products use 16 by 16 shared-memory tiles and separate FP32 multiply and add operations. The result matches the CPU.
+- Cancelling the context cannot stop a kernel that is already running.
+- Unsupported kernels and unavailable drivers return an error.
+- [Inline host launches](./inline-c.mdx) and explicit [block quantization](./typed-storage.mdx) require the CPU.
+
+A kernel that works on the CPU can be unsupported on the GPU. Start from a supported pattern in the [kernel language reference](../reference/kernel-language.mdx) and change one operation at a time.
+
+Prepared plans keep resident weights, graph intermediates and loop state on the device. Preparation can support fewer kernel forms than a one-shot call. For example, native mixed matrix products are a one-shot path, and indexed state needs a prepared plan with an explicit position.
+
+## Native matrix instructions
+
+The default `__dot` and `.precision = STRICT` give the ordered FP32 multiply and add. For the formats below, a strict product still transfers packed operands and decodes them in the GPU tile loader, so different formats, including an FP32 operand, can mix.
+
+Request hardware matrix instructions explicitly when you accept a different accumulation order and intermediate rounding:
+
+```c
+acc = __dot(a, b, acc, .precision = NATIVE);
+```
+
+Use matching input formats and an FP32 accumulator. A final cast, bias and ReLU work in the same patterns as the strict planner.
+
+| A and B format | CUDA target needed |
+|---|---|
+| `half` | SM 8.0 or newer |
+| `bfloat16` | SM 8.0 or newer |
+| `fp8_e4m3fn`, `fp8_e5m2` | SM 8.9 or newer |
+| `mxfp4`, `nvfp4` | SM 12.0a or 12.1a |
+
+For native FP4 formats, put the scales along `K`: `Axis: 1` on `A` and `Axis: 0` on `B`. Store values low nibble first across row boundaries. The last block may be short. For native NVFP4, supply one positive finite E4M3FN scale byte per 16 values and a positive finite FP32 `GlobalScale` per operand. The GPU applies both global factors to the finished FP32 dot before bias and ReLU, while strict mode applies them when it decodes each operand, so the two can differ in rounding and overflow.
+
+On a supported GPU, this command runs `testdata/native.cl`, a matrix product of MXFP4 operands, on device 0:
+
+```sh
+CGO_ENABLED=0 go run -tags cuda,nyanjit_no_fakecgo ./cmd/nyancl -backend cuda -tensors testdata/native.cl < testdata/native.json
+```
+
+The output `C.Data` is `AAAgQQAAAEI=`, the FP32 row `[10, 32]`.
+
+For complete native tiles, a GPU pass first repacks the operands and scales into warp register order and reserves temporary device memory equal to the packed inputs and scales. Partial tiles, FP8 operands and grids outside the tiled kernel's limits fall back to the guarded kernel. Unsupported formats, kernels or targets return an error when you run. The CPU supports strict mode only.
+
+## Tune a GPU kernel
+
+Start with a result you can check, then measure what your application waits for.
+
+**Check the boundary tiles first.** A kernel that is right for a full tile can be wrong at the edges. This launch computes `C = max(A × B + Bias, 0)` with two rows, three columns and depth five, so it exercises both output edges and the last depth step. It uses `testdata/gemm.cl` from the checkout:
+
+```sh
+cat > launch.json <<'JSON'
+{
+  "grid": [1,1],
+  "constants": {"M":2,"N":3,"K":5},
+  "buffers": {
+    "A": [[1,1,1,1,1],[0,0,0,0,2]],
+    "B": [[1,0,-1],[2,1,0],[3,0,1],[4,-1,0],[5,2,1]],
+    "Bias": [[-1,-3,0]],
+    "C": [[0,0,0],[0,0,0]]
+  }
+}
+JSON
+go run ./cmd/nyancl -fp32 testdata/gemm.cl < launch.json
+CGO_ENABLED=0 go run -tags cuda,nyanjit_no_fakecgo ./cmd/nyancl -backend cuda -fp32 testdata/gemm.cl < launch.json
+```
+
+Both commands print `C = [[14,0,1],[9,1,2]]`. Use these for correctness only. A fresh process also pays for Go start-up, JSON handling, device initialization and compilation.
+
+**Scale up without changing the calculation.**
+
+- The grid counts programs, not GPU threads. For a 4 by 8 output tile, use grid `[(M+3)/4, (N+7)/8]` with integer division. An undersized grid leaves output elements untouched, so fill outputs with a recognizable sentinel when you check coverage.
+- Keep the depth loop inside the kernel, and apply the bias and the activation after the final dot.
+- Test one full tile, one extra element and a production shape. Vary `M`, `N` and `K` separately.
+
+**Prepare once and reuse.** If the same weights serve many inputs, [prepare](./prepared-plans.mdx) a tensor command once. A one-shot call compiles and uploads on every call, and a prepared plan does that work once.
+
+**Fix the bottleneck you measured.**
+
+| Observation | Try |
+|---|---|
+| Repeated set-up dominates | Move preparation out of the request loop and reuse the fixed operand and bias. |
+| Transfers dominate | Keep intermediates inside a [tensor program](./tensor-programs.mdx) and publish only what you need. A session-owned host buffer alone does not make data resident on the device. |
+| Row reductions dominate | Keep the maximum and the sum in one program, and exclude padding from both. Test negative and partial rows. |
+| Matrix arithmetic dominates | Compare strict and native `__dot` on the same packed inputs and record the absolute error. |
+
+To compare alternatives fairly, keep inputs, outputs, arithmetic permissions and the timing boundary the same. Validate outside the timed region, run warm-up pairs, alternate the order and report the median and a high percentile.

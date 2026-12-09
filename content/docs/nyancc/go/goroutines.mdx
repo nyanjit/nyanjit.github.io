@@ -1,0 +1,228 @@
+---
+title: Goroutines and channels
+description: Start goroutines and exchange data over Go channels from C code with <nyancc/go.h>, in programs that a Go host runs with the NyanCC JIT.
+---
+
+A C23 program compiled into a JIT `Program` can start goroutines and exchange data over Go channels. The interface is one header, `<nyancc/go.h>`, with functions and macros, no keywords. The runtime is Go's own: a channel is a Go `chan`, a goroutine is a Go goroutine, and the C code runs as a managed Go function ([`[[nyancc::go_abi]]`](./go-abi.mdx)). Blocking on a channel parks the goroutine and costs no OS thread.
+
+The embedder supplies nothing: `CompileProgram` binds the header's operations to the runtime in the process.
+
+```c title="pipeline.c"
+#include <nyancc/go.h>
+
+[[nyancc::go_abi]] void worker(go_chan in, go_chan out) {
+    long *v = __nyancc_alloca(sizeof *v);       /* element memory: C memory */
+    while (go_chan_recv(in, v)) {                /* false: closed and drained */
+        *v *= 2;
+        if (!go_chan_send(out, v)) return;       /* false: the program is closing */
+    }
+    go_chan_close(out);
+}
+
+[[nyancc::go_abi]] long run(long n) {
+    go_chan a = go_chan_make(sizeof(long), 0), b = go_chan_make(sizeof(long), 8);
+    GO(worker, a, b);
+    long *p = __nyancc_alloca(sizeof *p);
+    long sum = 0;
+    for (long i = 1; i <= n; i++) {
+        *p = i;
+        go_chan_send(a, p);
+        go_chan_recv(b, p);
+        sum += *p;
+    }
+    go_chan_close(a);
+    return sum;
+}
+```
+
+The Go host compiles the program and calls `run`:
+
+```go title="main.go"
+package main
+
+import (
+    "fmt"
+    "log"
+    "os"
+
+    "github.com/nyanjit/nyanjit/backend/abi"
+    "github.com/nyanjit/nyanjit/compile"
+    "github.com/nyanjit/nyancc"
+)
+
+func main() {
+    src, _ := os.ReadFile("pipeline.c")
+    opts := nyancc.SourceOptions{Hosted: true, IncludeFS: nyancc.StandardHeaders(), Name: "pipeline.c"}
+    prog, err := nyancc.CompileProgram(
+        []nyancc.TranslationUnit{{Source: string(src), Options: opts}},
+        compile.TargetSpec{}, abi.C)
+    if err != nil {
+        log.Fatal(err)
+    }
+    defer prog.Close()
+    sum, err := prog.Call("run", 10)
+    fmt.Println(sum, err) // 110 <nil>
+}
+```
+
+## Channels
+
+Elements are fixed-size blocks of bytes, copied by value.
+
+| Name | Meaning |
+|---|---|
+| `go_chan` | `unsigned long`: a channel handle (generation and index in one word). 0 is never valid. |
+| `go_chan_make(elem_size, cap)` | A channel of `cap` elements of `elem_size` bytes (0 to 65,535). `cap` 0 is unbuffered. A macro, so it can pass the program's identity. |
+| `bool go_chan_send(ch, const void *elem)` | Blocks until sent. `false`: the program is closing. A closed channel is fatal. |
+| `bool go_chan_recv(ch, void *elem)` | Blocks until an element arrives. `false`: closed and drained, or the program is closing. |
+| `bool go_chan_try_send(ch, const void *elem)` | Never blocks. `true`: sent. `false`: no room or no receiver. A closed channel is fatal. |
+| `int go_chan_try_recv(ch, void *elem)` | Never blocks. 1: received. 0: nothing ready. -1: closed and drained. |
+| `void go_chan_close(ch)` | Closes the channel. Closing twice is fatal. |
+| `size_t go_chan_len(ch)`, `go_chan_cap(ch)` | Buffered count and capacity. |
+| `void go_chan_free(ch)` | Forgets the channel. The handle is invalid afterwards. Channels never freed live until the program is closed. |
+| `go_shutdown()` | `true` once `Program.Close` has started: tells a closed channel from a closing program after a `false` result. |
+
+## Goroutines
+
+`GO(f, a, ...)` starts a goroutine that runs `f(a, ...)`. `f` must be a `[[nyancc::go_abi]]` function with external linkage, with at most four parameters, each an integer or a pointer (not floating point; pointers must point to C memory), and the call must have exactly as many arguments as parameters. The result is ignored.
+
+`GO` passes the name of `f` as a string literal and the runtime looks it up once per call site, so nothing takes the address of a `go_abi` function. A misuse (an unknown or `static` function, a C-ABI function, the wrong argument count, a floating-point parameter) is a fatal error at the first execution of that `GO`, with a message. It is not a compile-time diagnostic.
+
+## select
+
+`go_select` waits on several channels at once and chooses uniformly at random among the ready cases, as Go's `select` does. There are two forms: `go_select` lists the cases in the call, and `go_selectv` takes an array.
+
+```c
+int k = go_select(false, GO_RECV(jobs, &job), GO_SEND(results, &result));
+switch (k) {
+case 0: /* a job arrived */ break;
+case 1: /* the result was sent */ break;
+case GO_SELECT_CLOSING: return;
+}
+
+int ok;
+k = go_select(true, GO_RECV_OK(jobs, &job, &ok));    /* ok: C memory */
+if (k == 0 && !ok) { /* jobs is closed and drained */ }
+```
+
+`go_select(has_default, case, ...)` takes `has_default` (an integer: `true` or `false`) first and then 0 to 16 cases. A case is `GO_SEND(ch, ptr)`, `GO_RECV(ch, ptr)` or `GO_RECV_OK(ch, ptr, okp)`. Only these macros can be cases; an array element or any other expression is a compile error. `ptr` is the element to send or the place to receive into, and `okp` is an `int *` that receives 1 when the case sent or received an element and 0 otherwise. All pointers must point to C memory. Every argument is evaluated once and nothing is allocated, so the call is valid in a loop.
+
+For a select that repeats over the same cases, or has more than 16, build the cases yourself and use `go_selectv(has_default, n, cases)`:
+
+```c
+go_case *cs = __nyancc_alloca(2 * sizeof *cs);
+cs[0] = GO_RECV_CASE(jobs, &job);          /* job: C memory */
+cs[1] = GO_SEND_CASE(results, &result);
+switch (go_selectv(false, 2, cs)) {
+case 0: if (cs[0].ok) { /* received */ } else { /* jobs is closed and drained */ } break;
+case 1: /* sent */ break;
+case GO_SELECT_CLOSING: return;
+}
+```
+
+- Both forms return the index of the chosen case, in the order written. With `has_default` true they never block and return `GO_SELECT_DEFAULT` (-1) if nothing is ready.
+- They return `GO_SELECT_CLOSING` (-2) when the program is closing and no case is ready (it may also choose it when a case is ready). `go_select(false)` with no case blocks until the program closes.
+- A case with channel 0 is never ready. `go_selectv` takes at most 65,534 cases.
+- The array of `go_selectv` and its element pointers must be in C memory: a static array or `__nyancc_alloca`. The address of an automatic array is refused.
+- In `go_selectv`, a receive case sets its `ok` field to 1 when an element was stored and 0 when the channel is closed and drained (the element is untouched). A chosen send sets `ok` to 1; other cases have 0.
+- A send on a closed channel is fatal, as in Go.
+
+## Time
+
+| Name | Meaning |
+|---|---|
+| `long long go_now_ns(void)` | Nanoseconds on a monotonic clock whose zero is the start of the process. |
+| `void go_yield(void)` | Lets other goroutines run (`runtime.Gosched`). |
+| `bool go_sleep_ns(ns)` | Sleeps at least `ns` nanoseconds. `false`: the program is closing and the sleep was cut short. `ns <= 0` returns at once. |
+| `go_chan go_after(ns)` | A channel of 8-byte elements that receives `go_now_ns()` once, `ns` nanoseconds from now. |
+| `go_chan go_tick(ns)` | A channel of 8-byte elements that receives one every `ns` nanoseconds (`ns` must be positive). A tick is dropped if the previous one is still unread. |
+| `bool go_timer_stop(timer)` | Stops a timer and keeps its channel. `true` if it was still pending. An element already sent stays. |
+
+Use a timer channel as a case of `go_select` for a timeout. `go_chan_free` on a timer channel also stops the timer. Timers never stopped or freed end when the program is closed.
+
+## Wait groups, mutexes and once
+
+Each has a make macro and a free function (`go_wg_free`, `go_mutex_free`, `go_once_free`); blocked goroutines stay blocked when the object is freed, and objects never freed live until the program is closed.
+
+| Name | Meaning |
+|---|---|
+| `go_wg`, `go_wg_make()`, `go_wg_free(wg)` | A wait group (`sync.WaitGroup`). |
+| `go_wg_add(wg, delta)`, `go_wg_done(wg)` | Adjust the counter. One that would become negative is fatal. |
+| `bool go_wg_wait(wg)` | Blocks until the counter is zero. `false`: the program is closing. |
+| `go_mutex`, `go_mutex_make()`, `go_mutex_free(m)` | A mutex (not recursive; any goroutine may unlock). |
+| `bool go_mutex_lock(m)` | Blocks until the lock is held (`true`), or returns `false` if the program is closing before it could be taken. A free mutex is taken even then. Do not unlock after `false`. |
+| `bool go_mutex_trylock(m)`, `go_mutex_unlock(m)` | Unlocking an unlocked mutex is fatal. |
+| `go_once`, `go_once_make()`, `go_once_free(o)` | A once object. |
+| `int go_once_begin(o)`, `go_once_end(o)` | `go_once_begin` returns 1 to exactly one caller, which runs the initializer and then calls `go_once_end`; every other caller blocks until `go_once_end` and returns 0. -1: the program is closing while it waited. |
+
+```c
+if (go_once_begin(o) == 1) { init(); go_once_end(o); }
+```
+
+An initializer that never reaches `go_once_end` blocks the others until the program is closed. (A callback form does not exist: it would need a second Go entry on a goroutine that already holds the program's read lock.)
+
+## Rules
+
+All of them are diagnosed.
+
+- **Only `[[nyancc::go_abi]]` functions can use the header.** Every operation is a call into Go's runtime, which can block, grow the stack or collect. A plain C function that calls one is a compile error naming the operation and the function, for example `go_chan_send (<nyancc/go.h>) is called in "f", which is not a go_abi function`. The `nyancc` command's run mode starts a C `main`, so it cannot use the header: goroutines are for embedders that call `go_abi` functions with `Program.Call` or `GoFunc`.
+- **JIT programs only.** `-o`, `-c`, `-emit-object`, `-emit-syso`, `-emit-go-asm` and freestanding executables refuse a unit that includes the header, naming the output. Use `<threads.h>` there.
+- **Element memory is C memory.** The pointer given to `send`, `recv`, `try_send`, `try_recv` and `go_select` must point to a static or global object, `malloc`ed memory or an `__nyancc_alloca` block. The address of an automatic object is refused: the goroutine stack can move while a call blocks. Elements are copied as bytes. No Go pointer can be an element.
+- **Handles are checked.** A stale handle (freed), a reused slot (the generation differs), 0 or an invented value ends the program with `nyancc: <nyancc/go.h>: invalid channel handle 0x...`. Sending on a closed channel and closing twice are Go panics (`send on closed channel`, `close of closed channel`), which end the process unless recovered in Go. Handles are process-wide numbers: a live channel of another program works; a closed program's handle is invalid.
+- **Limits.** Element size below 65,536 bytes, capacity below 2^30, at most 67,108,864 live channels (1,048,576 on 386), and at most four arguments to `GO`.
+- **Preemption.** In a `go_abi` function, every loop without `return`, `goto`, labels, `switch`, `defer` or clean-ups is wrapped in an async-safe scope, so `while (!*flag) x++;` is preempted by the Go scheduler and does not stall the garbage collector. A loop that has one of those constructs, and every loop of a function that can raise, keeps plain code: an infinite loop there that calls nothing stalls stop-the-world. Loops that block on a channel or call C are fine. This needs the split-prologue support described under [Go release and registrations](./go-abi.mdx#go-release-and-registrations).
+
+## Closing
+
+Every call of an entry holds the program's read lock for its whole duration, so `Program.Close` waits for all goroutines that C code started. `Close` first closes a program-wide quit channel that every blocking operation also waits on: they return `false`, `go_shutdown()` is `true`, and goroutines are expected to return.
+
+**A goroutine that ignores `false` and keeps looping makes `Close` wait forever.** Operations that do not block keep working during the shutdown. A goroutine that `GO` started but that had not yet entered its function when `Close` began never runs. After `Close` the program's channels are freed.
+
+## Cost
+
+Measured on arm64 with Go 1.27, as order of magnitude. Each operation is a Go call (about 1 ns) plus the Go channel work plus a handle lookup, and a blocking operation waits with a `select` on the quit channel.
+
+| Operation | C in `go_abi` | Pure Go |
+|---|---|---|
+| Unbuffered, producer and consumer on goroutines | 223 to 245 ns per element | 130 to 155 ns |
+| Buffered (64) | 56 to 59 ns | 43 to 45 ns |
+| `try_send` plus `try_recv` pair (buffered 1) | 46 ns (23 per operation) | |
+| `go_chan_len` | 3 ns | |
+| `GO` plus a goroutine that closes a channel plus `recv` plus make and free | 1,050 to 1,600 ns | 360 to 520 ns (goroutine only) |
+
+1,000 goroutines parked in `go_abi` code do not take 1,000 threads.
+
+**Threads.** A goroutine that holds `runtime.LockOSThread` costs one OS thread while it is parked. A `go_abi` function that uses `errno`, thread-local objects or other thread-affine library functions is pinned (see [thread pinning](./go-abi.mdx#thread-pinning)), so 200 parked pinned goroutines used 11 to 209 threads in a measurement, and the threads were not retired during the run. The same functions without the pin stay at 11 to 13 threads. Keep thread-affine calls out of goroutines that park.
+
+## Host API
+
+Go code of the embedder can make channels, wait groups and mutexes that C uses by handle, and view the ones C made. A handle is the `uintptr` that C holds as `go_chan`, `go_wg` or `go_mutex`: pass it as an argument of `Program.Call`, or take it from a C function's result. A program that does not include `<nyancc/go.h>` has no runtime, and every constructor returns an error saying so.
+
+```go
+in, _ := nyancc.MakeChan[int64](prog, 0)       // C sees a go_chan of 8-byte elements
+go func() {
+    for i := int64(1); i <= 10; i++ {
+        in.Send(i)
+    }
+}()
+total, _ := prog.Call("sum", in.Handle(), 10)   // a go_abi function that calls go_chan_recv ten times
+```
+
+| Name | Meaning |
+|---|---|
+| `func (p *Program) NewChan(elemSize, capacity int) (uintptr, error)` | A channel as `go_chan_make` makes it; returns its handle. |
+| `func MakeChan[T any](p *Program, capacity int) (*Chan[T], error)` | A channel of `T` in the program's table. |
+| `func RegisterChan[T any](p *Program, ch chan T) (*Chan[T], error)` | Puts a channel that the host made into the table (a non-nil, bidirectional `chan T`). |
+| `func ChanOf[T any](p *Program, handle uintptr) (*Chan[T], error)` | A typed view of the channel that a handle names (made by C, by `NewChan` or registered). |
+| `Chan[T]`: `Handle()`, `Chan()`, `Len()`, `Cap()` | The handle for C, and the Go channel itself, for `select` and `range`. |
+| `Send(v)`, `TrySend(v)`, `Recv()`, `TryRecv()`, `Close()`, `Free()` | Channel operations. `Send` and `Recv` give up when the program starts closing. A closed channel is `ErrChanClosed` instead of a panic. |
+| `func (p *Program) Closing() <-chan struct{}` | Closed when `Program.Close` begins: the host's quit case for a `select` over `Chan()`. |
+| `func (p *Program) NewWaitGroup() (*WaitGroup, error)`, `WaitGroup(handle)` | Make, or view a `go_wg_make` wait group: `Handle`, `Add`, `Done`, `Wait`, `Free`. |
+| `func (p *Program) NewMutex() (*Mutex, error)`, `Mutex(handle)` | Make, or view a `go_mutex_make` mutex: `Handle`, `Lock`, `TryLock`, `Unlock`, `Free`. |
+| `ErrInvalidHandle`, `ErrChanClosed` | Returned for stale or wrong-kind handles, and for sends on a closed channel. |
+
+`T` must be free of pointers: numbers, `bool`, `uintptr`, and arrays and structs of them, at most 65,535 bytes. A `Chan[T]` is the same Go channel that C sees, not a copy, so `Chan()` costs nothing per operation. The Go struct of `T` must have the layout of the C type; compare `unsafe.Sizeof` with `sizeof`. Handles are valid until `Free`, `go_chan_free` or `Program.Close`; after `Close` the constructors return an error and a `Chan[T]` still works as a plain Go channel. A host goroutine blocked directly on `Chan()` is released only by the other side or a close, so also select on `Program.Closing()`.
+
+## Not supported
+
+Channels as elements, the C `main` as a user of the header, blocking from C-ABI functions, and floating-point arguments to `GO`.

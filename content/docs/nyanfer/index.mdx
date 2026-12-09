@@ -1,0 +1,71 @@
+---
+title: Overview
+description: Nyanfer runs local language model checkpoints from a single Go command, with CPU execution by default and CUDA as an opt-in backend.
+---
+
+Nyanfer is an inference engine for local language models, written in Go. You point the `nyanfer` command at a checkpoint directory, give it a prompt, and it prints greedy-decoded tokens or text. There is no server and no Python process: tokenization, weight loading, the KV cache and the decode loop all run in Go.
+
+```sh
+$ nyanfer -model /path/to/gemma-4-E4B-it -text 'What is 2 + 2?' -generate 16
+```
+
+The numerical work is done by **NyanCL**, a tensor-kernel compiler and runtime that Nyanfer builds on. NyanCL in turn generates machine code with [NyanCC](/nyancc) and [NyanJIT](/nyanjit), so Nyanfer itself contains no hand-written assembly or C kernels. See [NyanCL](/nyancl) for what the kernel layer offers.
+
+<Callout type="warn" title="Pre-release">
+Nyanfer and NyanCL have no public repositories yet. You build Nyanfer from a source checkout that sits next to checkouts of NyanCL, NyanCC and NyanJIT. See [Installation](./installation.mdx).
+</Callout>
+
+## What it runs
+
+| Model | Checkpoint format | Backends |
+|---|---|---|
+| SmolLM2-135M | BF16 safetensors | CPU |
+| Gemma 4 E4B IT (text decoder) | BF16 safetensors | CPU |
+| NVIDIA Nemotron Nano 9B v2 | BF16 safetensors | CPU, CUDA |
+| Qwen4-35B-A3B NVFP4 (hybrid mixture of experts) | NVFP4 safetensors | CPU, CUDA |
+
+The CLI reads `model_type` from the checkpoint's `config.json` and picks the executor. Each executor then checks the exact dimensions it was written for, so a checkpoint with a different shape is rejected rather than run wrongly. See [Supported models](./models/overview.mdx).
+
+## What it is good for
+
+- **Running small and mid-size open models locally** from one binary, on Linux ARM64 or x86-64.
+- **Checking numerical behaviour.** Every executor is tested against reference outputs, and a paired harness compares Nyanfer with a vLLM reference. See [Verification](./guides/verification.mdx).
+- **Measuring kernels end to end.** The [benchmark harness](./guides/benchmarking.mdx) records paired timings as JSON.
+- **Seeing how a paged KV cache behaves.** SmolLM2 shares full 64-token pages between requests through a prefix tree. See [KV cache and prefix reuse](./guides/kv-cache.mdx).
+
+## What it is not
+
+Nyanfer is a command-line runner and a test bed, not a serving stack. Sampling is greedy only. There is no HTTP API, no batching of independent requests and no chat template beyond the single-turn formats described for each model.
+
+## Backends
+
+The CPU is the default for every model. CUDA is opt-in: build with `-tags cuda` and pass `-cuda` for Nemotron or Qwen4. ROCm exists only inside the benchmark test binaries; the `nyanfer` command has no ROCm option. See [CUDA and ROCm](./guides/cuda-and-rocm.mdx).
+
+## Where to go next
+
+<Cards>
+  <Card title="Installation" href="/nyanfer/installation">
+    Lay out the source checkouts and build the command.
+  </Card>
+  <Card title="Quick start" href="/nyanfer/quick-start">
+    Run a first prompt and see prefix reuse.
+  </Card>
+  <Card title="Supported models" href="/nyanfer/models/overview">
+    Checkpoints, tokenizers and limits for each model.
+  </Card>
+  <Card title="CUDA and ROCm" href="/nyanfer/guides/cuda-and-rocm">
+    Build tags, driver requirements and GPU options.
+  </Card>
+  <Card title="KV cache and prefix reuse" href="/nyanfer/guides/kv-cache">
+    Paged attention and sharing prompts between requests.
+  </Card>
+  <Card title="Verification" href="/nyanfer/guides/verification">
+    Unit tests, integration tests and paired reference checks.
+  </Card>
+  <Card title="Benchmarking" href="/nyanfer/guides/benchmarking">
+    Run the end-to-end harness and read its output.
+  </Card>
+  <Card title="CLI reference" href="/nyanfer/reference/cli">
+    Every flag and what it applies to.
+  </Card>
+</Cards>

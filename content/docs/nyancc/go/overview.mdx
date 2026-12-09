@@ -1,0 +1,105 @@
+---
+title: Go interoperability overview
+description: The ways to use C code from Go with NyanCC, without cgo, and how to choose between them.
+---
+
+NyanCC is written in Go and its code generator needs no C toolchain, so it can connect C and Go without cgo. There are four ways to do it. They differ in when the C code is compiled and how it reaches the Go program.
+
+| | JIT in the Go process | Go assembly | `.syso` package | Go ABI functions |
+|---|---|---|---|---|
+| **What you do** | Call the NyanCC library from your program | Run `nyancc -emit-go-asm` and `-emit-go-decl`, commit the output | Run `nyancc -emit-syso`, commit the output | Mark C functions `[[nyancc::go_abi]]` in a JIT program |
+| **C is compiled** | At run time, in your process | At development time | At development time | At run time |
+| **Needs at run time** | The `nyancc` module (a Go library) | Nothing for leaf functions; `purego` for the others | `purego` (cgo off) or the internal linker (cgo on) | The `nyancc` module |
+| **Needs C toolchain** | No | No | No (a glibc sysroot for a different target architecture) | No |
+| **Platforms** | Linux amd64, arm64, 386 | Linux amd64, arm64, 386 | Linux amd64, arm64, 386 | Linux amd64, arm64, 386 |
+| **Calls from Go** | `Program.Call`, typed `GoFunc` | Plain Go functions | Plain Go functions | `Program.Call`, `GoFunc`, `CallVariadic`, goroutines |
+| **C calling Go** | `extern "Go"` call-outs | No | No | `extern "Go"` call-outs, directly |
+| **Page** | [Frontend and JIT API](#the-jit-in-your-process) | [Go assembly](./go-assembly.mdx) | [`.syso` packages](./syso.mdx) | [Go ABI functions](./go-abi.mdx) |
+
+## Choosing
+
+- **You want to compile C at run time**, for plugins, scripting, test fixtures, or a tool that runs user-supplied C: use the JIT. It is also the only option that can call Go from C and run C on goroutines.
+- **You want to ship a Go package that contains a few hot C functions**, with no build-time dependency on a C compiler and no cgo: use Go assembly. Leaf functions (no calls, no stack frame) are called as ordinary Go assembly functions with no call overhead beyond Go's own. Functions that call libc or need a stack frame still work, through `purego`.
+- **You want to wrap a larger C code base** that uses libc, threads, thread-local storage, structures by value, variadic functions or atomics: use a `.syso` package. The whole program is compiled to an ELF object that Go's linker links in.
+- **You want C code to block on channels, run as goroutines or call Go functions directly**: use [Go ABI functions](./go-abi.mdx) and [`<nyancc/go.h>`](./goroutines.mdx). If those goroutines do file or network I/O, [`<nyancc/libc.h>`](../reference/libc-emulation.mdx) lets `read`, `write`, `accept`, `sleep` and friends park the goroutine instead of holding an OS thread.
+
+All four take the same input, a C23 source with functions that Go calls marked `extern "Go"`:
+
+```c
+extern "Go" long SumTo(long n) {
+    long s = 0;
+    for (long i = 1; i <= n; i++)
+        s += i;
+    return s;
+}
+```
+
+Go assembly keeps the C name as the Go name; `.syso` capitalizes the first letter. Start the name with a capital letter to get the same exported Go function everywhere.
+
+## The JIT in your process
+
+The root package of the NyanCC module (`github.com/nyanjit/nyancc`) compiles C translation units to machine code inside your process and binds them to Go:
+
+```go
+import (
+    "github.com/nyanjit/nyanjit/backend/abi"
+    "github.com/nyanjit/nyanjit/compile"
+    "github.com/nyanjit/nyancc"
+)
+
+source := `
+extern "Go" double hypot2(double x, double y) { return x * x + y * y; }
+`
+opts := nyancc.SourceOptions{Hosted: true, IncludeFS: nyancc.StandardHeaders(), Name: "m.c"}
+prog, err := nyancc.CompileProgram(
+    []nyancc.TranslationUnit{{Source: source, Options: opts}},
+    compile.TargetSpec{}, abi.C)
+if err != nil {
+    log.Fatal(err)
+}
+defer prog.Close()
+
+var hypot2 func(float64, float64) float64
+if err := prog.GoFunc("hypot2", &hypot2); err != nil {
+    log.Fatal(err)
+}
+fmt.Println(hypot2(3, 4)) // 25
+```
+
+| Call | Use |
+|---|---|
+| `CompileProgram(units, spec, convention)` | Compile and bind. `compile.TargetSpec{}` is the host. `abi.C` or `abi.Go` is the [entry convention](./go-abi.mdx#entry-convention). |
+| `CompileProgramWithSymbols(units, spec, convention, symbols)` | The same, with `NativeSymbols`: `Functions` and `Objects` (addresses of native symbols for C to call or reference) and `GoFunctions` (Go functions that `extern "Go"` declarations call). |
+| `Program.Call(name, args...)` | Call an external function with machine words (`uintptr`) and get the result word. |
+| `Program.GoFunc(name, &fn)` | Fill a Go function variable with a typed entry. Needs `extern "Go"` on the definition or `abi.Go`. Integer widths and signedness must match C; `uintptr` for pointers. |
+| `Program.CallWithRecords`, `CallVariadic` | Calls whose signatures take records, complex numbers, `long double` or varargs. `CallVariadic` is also the way to call a variadic [`go_abi`](./go-abi.mdx#variadic-functions) function. |
+| `MakeChan`, `RegisterChan`, `ChanOf`, `Program.NewChan`, `NewWaitGroup`, `NewMutex` | Go-side views of the channels, wait groups and mutexes that C code uses through [`<nyancc/go.h>`](./goroutines.mdx#host-api). |
+| `Program.CEntryAddress(name)` | The platform C-ABI entry address, for passing to native code. |
+| `Program.RunMain(args)` | Run `main`; this is what the `nyancc` command does. |
+| `Program.Close()` | Wait for running calls (and goroutines), then release the code. |
+
+Program lifetime and Go pointers follow the rules below, which hold for every way of calling C from Go.
+
+## Rules for Go pointers
+
+C code receives pointers as `uintptr`. The Go garbage collector does not see them, and C code is not subject to the Go memory model. So:
+
+- Keep the memory a pointer refers to alive and unmoved for as long as C can use it. Pin Go heap objects (`runtime.Pinner`), or allocate in C memory.
+- Do not pass a pointer to a Go stack variable.
+- C code must not store a Go pointer in a place that needs a Go write barrier.
+- Go code must not hold a pointer into memory that C frees.
+
+## Checking structures shared with C
+
+When Go and C both describe the same structure, `nyancc -emit-go-layout` generates compile-time assertions that fail `go build` if the sizes, alignments or field offsets differ. See [Go assembly](./go-assembly.mdx#checking-struct-layouts).
+
+## Using the compiler as a library
+
+If you only need to read C (declarations, types, struct layouts, constants, diagnostics), use [`nyancc/frontend`](./frontend-library.mdx). It does not pull in the code generator.
+
+## Limits
+
+- Linux on amd64, arm64 and 386. The JIT API and every Go output need Linux; Windows and macOS targets produce [objects and executables](../guides/objects-and-executables.mdx) only. A cross-target `.syso` package needs the target's glibc sysroot (see [`.syso` packages](./syso.mdx#cross-target-packages)).
+- The C library is glibc's, loaded dynamically; there is no musl support.
+- C `setjmp`, thread-local storage and signal handlers inside Go programs have caveats; see [setjmp and contexts](../language/setjmp-and-contexts.mdx) and the notes on each page.
+- A Go-assembly leaf function cannot be preempted. A long-running loop in one delays garbage collection and other goroutines on that thread.

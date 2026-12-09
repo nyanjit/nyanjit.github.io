@@ -1,0 +1,128 @@
+---
+title: Values
+description: Value types, entry parameters, constants, casts and deferred expressions in the NyanJIT Builder.
+---
+
+Every operation on the Builder returns a `nyanjit.Value`: a handle to a typed result. A value belongs to the Builder that created it and, within it, to the scope that was current when it was created. Passing a value to another Builder is an error that `Finish` reports.
+
+## Value types
+
+| Type | Widths | Notes |
+| --- | --- | --- |
+| Integers | 8, 16, 32, 64 and 128 bits | Arithmetic wraps at the value's width. 128-bit values have no division. |
+| Native integers | the target's pointer width | 32 bits on 386, 64 bits elsewhere. See [Native values](#native-values). |
+| Floating point | 32 and 64 bits | IEEE 754 bit patterns held in ordinary 32- and 64-bit values. The operation decides how bits are read. |
+| Vectors and masks | up to 512 bits per vector | See [SIMD](./simd.mdx). |
+
+`value.Type()` returns an `ir.Type` and `value.Bits()` the total width in bits. `Bits()` is 0 for a native value; compare `Type()` with `ir.Native()` instead. `b.Valid(value)` reports whether a value is currently usable, for example not yet expired by `Leave`.
+
+## Entry parameters
+
+An entry parameter is declared in the order the caller passes it. Each parameter is described by an `abi.Word`: a kind and a width.
+
+| Method | Declares |
+| --- | --- |
+| `Param()` | A 64-bit unsigned word. |
+| `ParamBits(bits)` | An unsigned word of 8, 16, 32 or 64 bits, or `ir.NativeWidth`. |
+| `ParamNative()` | An unsigned word of the target's pointer width. |
+| `ParamWord(abi.Word{Kind, Bits})` | A word of any kind: `abi.WordUnsigned`, `abi.WordSigned`, `abi.WordFloat` or `abi.WordPointer`. |
+
+```go
+b := nyanjit.NewBuilder()
+n := b.ParamNative()
+small := b.ParamBits(32)
+f := b.ParamWord(abi.Word{Kind: abi.WordFloat, Bits: 64})
+```
+
+A narrow integer parameter arrives zero-extended whatever its kind. For a `WordSigned` parameter, call `SignExtend` when you need the signed value. A `WordFloat` parameter is a binary32 or binary64 pattern that the caller passes in a floating point register; without it, floating point values are passed as integer bit patterns. `WordPointer` parameters are for the Go calling convention; see [Calling Go code](./calling-go.mdx).
+
+`Results(words...)` declares the words the function returns. Call it before the first `Return`; without it, each returned value is an unsigned word of its own width:
+
+```go
+b.Results(abi.Word{Kind: abi.WordSigned, Bits: 8})
+b.Return(b.CastUnsigned(b.Param(), 8))
+```
+
+With this declaration `Code.Call(0xf0)` returns the result sign-extended to `0xfffffffffffffff0`; with the default unsigned word it would return `0xf0`. `Return` accepts one scalar, a 128-bit value (returned as two 64-bit unsigned words, low first), or several values in a Go-ABI function.
+
+The full rules for words, kinds and signatures are in [FFI and system calls](./ffi.mdx#call-boundaries-and-signatures) and [ABI and architecture configuration](./abi.mdx#argument-and-result-words).
+
+## Constants
+
+| Method | Creates |
+| --- | --- |
+| `Const(v)` | A 64-bit integer. |
+| `ConstBits(bits, v)` | An integer of 8, 16, 32, 64 bits (or native), truncated to `bits`. |
+| `ConstNative(v)` | An integer of the target's pointer width. On 386 `v` must be the zero or sign extension of its low 32 bits, or lowering fails. |
+| `ConstBytes(bits, data)` | An integer of any width, including 128 bits, from little-endian bytes. A short input is zero-extended. |
+| `Float32(f)`, `Float64(f)` | The IEEE 754 bit pattern of `f`. |
+| `Literal(v)`, `LiteralBits(bits, v)` | A [deferred](#deferred-expressions) constant that adds no instruction until it is used. |
+| `Symbol(name)` | A native-width constant whose value is supplied later. |
+
+Constants fold into immediates and addressing modes where the target allows it.
+
+### Symbols
+
+`Symbol` creates a constant that you supply when you bind the code, so one lowered template can be bound several times with different values. It is suitable for addresses of data and of Go functions:
+
+```go
+b := nyanjit.NewBuilder()
+b.Return(b.Add(b.ParamNative(), b.Symbol("bias")))
+program, err := b.Finish()
+// ...
+unit, err := compile.Lower(target, program, compile.Func{ABI: abi.C})
+template, err := unit.Template()
+c1, err := template.Bind(execution.Symbols{"bias": 100})
+c2, err := template.Bind(execution.Symbols{"bias": 1000})
+// c1.Call(1) == 101, c2.Call(1) == 1001
+```
+
+If instead you want the compiler to specialize on the value, set `compile.Func.Constants` before lowering: the symbol is substituted at compile time (`Constants: map[string]uint64{"bias": 7}` turns the addition into `add X0, X0, #7` on arm64). When `Constants` is not empty it must bind every symbol the program uses, and every entry must name a used symbol. See [Symbols and errors](../compiler/symbols-and-errors.mdx).
+
+## Native values
+
+`ParamNative`, `ConstNative`, `CastNative` and, with `ir.NativeWidth`, `ParamBits`, `ConstBits` and `CastUnsigned` give values of the target's pointer width. Lowering resolves that to 32 bits on 386 and 64 bits elsewhere, whatever host builds the program, so one program that uses only native values and addresses lowers for every target. Use native values for sizes, counts, indexes and addresses.
+
+- Native values mix only with native values. `Add` of a native and a 64-bit value is rejected, so cast at the boundary with `CastNative` or `CastUnsigned`.
+- Addresses, `Symbol`, `StackData` addresses, `ReturnAddress`, `FrameAddress` and checkpoint operands are native. Address operands of `Load` and `Store` also accept 32- and 64-bit values.
+- A `ConstNative` value must fit 32 bits (as a zero or sign extension) to lower for 386.
+
+`Data` views, `StackData` and cells embed the Go layouts of the building process. They lower only for targets whose pointer width equals the host's; see [Memory and data](./memory-and-data.mdx).
+
+## Casts and bit fields
+
+| Method | Effect |
+| --- | --- |
+| `CastUnsigned(v, bits)` | Truncates or zero-extends to `bits`. Use `ir.NativeWidth` for the pointer width. |
+| `CastNative(v)` | Truncates or zero-extends to the pointer width. |
+| `SignExtend(v, width)` | Sign-extends the low `width` bits (8, 16 or 32, or `ir.NativeWidth`) to 64 bits. |
+| `ExtractBits(v, offset, bits)` | Extracts `bits` bits starting at bit `offset`. |
+| `Concat(parts...)` | Joins values, the first part in the low bits. Together with `ExtractBits` this builds and takes apart 128-bit values. |
+
+```go
+lo, hi := b.Param(), b.Param()
+x := b.Concat(lo, hi)                       // a 128-bit value
+y := b.Add(x, b.ConstBytes(128, []byte{1})) // add one
+b.Return(b.ExtractBits(y, 0, 64), b.ExtractBits(y, 64, 64))
+```
+
+Called with `lo = 2^64 - 1` and `hi = 1`, the function returns `lo = 0` and `hi = 2`.
+
+## Deferred expressions
+
+Arithmetic methods on a `Value` (`Add`, `Sub`, `Mul`, `And`, `Or`, `Xor`, `MulConst`, the shifts and rotations, `Select`, `FAdd` and the other floating point operations) compose a pure expression tree instead of emitting an instruction. The tree is materialized where it is used, as an operand of an ordered operation, a predicate or a branch, which lets the target choose instructions and fold constants into addressing:
+
+```go
+base, index := b.Param(), b.Param()
+b.Return(b.Load64(base.Add(index.MulConst(8)).Add(b.Literal(16))))
+```
+
+On arm64 this becomes `add X0, X0, X1, lsl #3` followed by `ldr X0, [X0, #16]`. On amd64 the `lea` takes base, index and scale in one instruction. `Literal` is the deferred constant for use inside such a tree.
+
+The `Builder` methods with the same names (`b.Add(x, y)`) record an instruction at that point in the stream. Prefer the `Value` methods when you build addresses or other expressions that feed a single use, and keep an intermediate result in a `Var` or a materialized value when many uses share it.
+
+A deferred expression is a pure tree of its operands, so it can be used in any block where its operands are usable. Pure literal expressions are rematerialized in each block that needs them, so a constant defined in one block is free to use in another.
+
+## Next
+
+[Control flow](./control-flow.mdx) shows how values flow through blocks and variables.

@@ -1,0 +1,101 @@
+---
+title: Resident loops
+description: Run a whole time-stepping loop, such as an n-body simulation, in one submission with FP64 state, scaled updates and sampled frames.
+---
+
+A **resident loop** advances a simulation for many steps inside a single call. Each step evaluates one FP32 pair stage, such as a force law over every pair of particles, and then updates FP64 state vectors with short scaled additions. State, compiled kernels and the stream stay on the device for the whole trajectory, so nothing crosses to the host between steps except the frames you ask to sample.
+
+<Callout type="info" title="Advanced">
+Loops are aimed at particle simulations with a pair stage and an integrator. For general multi-stage computations and state, use [Tensor programs](./tensor-programs.mdx) or [stateful graphs](./prepared-plans.mdx#state-between-runs).
+</Callout>
+
+Run a loop with `session.Execute(ctx, cl.Command{Loop: &loop})`. CPU, CUDA and ROCm sessions all support loops. Any device that reports `FP64Loop` in its capabilities can run one.
+
+## The loop descriptor
+
+```go
+type Loop struct {
+    Stage           Stage
+    State           map[string][]float64
+    Finish, Advance []ScaledAdd
+    Steps, Stride   int
+    Samples         map[string][]float64
+}
+
+type ScaledAdd struct {
+    Dst, Src string
+    Scale    float64
+}
+```
+
+| Field | Meaning |
+|---|---|
+| `Stage` | The pair stage. It follows the prepared pair binding rules. Its `Slots` map gives one FP64 state name for each dynamic input. Several fields may read the same state. Pair outputs keep their local names, which must differ from the state names. |
+| `State` | FP64 state vectors, all with one entry per target. |
+| `Steps` | The number of steps, from 1 to 1,048,576. |
+| `Finish` | Updates applied after the stage at every step after step 0. |
+| `Advance` | Updates applied before each step, except after the last. |
+| `Stride` and `Samples` | Optional output frames. See below. |
+
+The loop runs like this:
+
+1. Evaluate the pair stage at steps 0 through `Steps`. Dynamic inputs are converted from FP64 state to FP32 for each evaluation.
+2. At each step after zero, apply the `Finish` list, then sample state.
+3. Before the last step, apply the `Advance` list.
+
+Each `ScaledAdd` computes `Dst = fma(Scale, Src, Dst)` in FP64, in list order. A source can be a state vector or a pair output. Only state vectors are writable.
+
+For a leapfrog (kick-drift-kick) integrator with time step `dt`, the velocity update by half a step is the finishing kick, and the advance list applies the other half kick and the drift:
+
+```go
+for k, x := range []string{"X", "Y", "Z"} {
+    v, a := "V"+x, []string{"Ax", "Ay", "Az"}[k]
+    kick := cl.ScaledAdd{Dst: v, Src: a, Scale: 0.5 * dt}
+    loop.Finish = append(loop.Finish, kick)
+    loop.Advance = append(loop.Advance, kick, cl.ScaledAdd{Dst: x, Src: v, Scale: dt})
+}
+```
+
+Here `X` and `V*` are state vectors and `Ax` is a pair output (the acceleration).
+
+## Sampling frames
+
+To record the trajectory, supply `Samples` keyed by state name and set `Stride` between 1 and `Steps`. Each flat slice holds `1 + ceil(Steps / Stride)` frames of target values, including both endpoints. If you do not need frames, omit both fields. State and sample slices must not overlap.
+
+## Limits and failure
+
+- Steps: 1 to 1,048,576. State vectors: 1 to 32. Update operations: at most 64 per list.
+- State, samples, status and dynamic FP32 planes together are limited to 256 MiB.
+- A non-finite state, stage result or FP32 conversion fails the call.
+- State and samples are published only after the whole call succeeds and the device is cleaned up. A cancelled call drains outstanding work first.
+
+## Reuse a loop
+
+`Execute` compiles and uploads on every call. To advance the same simulation in intervals, prepare the loop once. `Session.Prepare(ctx, cl.Command{Loop: &loop})`, `cuda.Device.PrepareLoop` and `rocm.Device.PrepareLoop` return a `*cl.Prepared` that compiles once, snapshots the stage's fixed inputs and binds your state and sample slices:
+
+```go
+func advance(ctx context.Context, device cuda.Device, loop cl.Loop, intervals int) (err error) {
+    plan, err := device.PrepareLoop(ctx, loop)
+    if err != nil {
+        return err
+    }
+    defer func() { err = errors.Join(err, plan.Close()) }()
+    for range intervals {
+        if err = plan.Run(ctx, nil); err != nil {
+            return err
+        }
+    }
+    return nil
+}
+```
+
+Each `Run(ctx, nil)` advances the same state by `loop.Steps` and replaces the samples for that interval. Copy samples out between calls if you need to keep them.
+
+- Read or edit the bound state and sample slices only between runs. Replacing entries in the original maps does not rebind the plan.
+- An unchanged state skips the next upload. If `Finish` leaves every dynamic input untouched, the first evaluation of the next interval also reuses the previous interval's last pair results.
+- A failed run leaves your host buffers unchanged. A failed device synchronization can require closing and rebuilding the plan.
+- Each successful `Run` commits on its own, independent of later calls and `Close`.
+
+## Splitting work across devices
+
+A loop runs on one device. To use several devices for a simulation, either run independent trajectories on different devices, or split each force calculation across devices using the `distributed` package. Splitting each step adds communication to every step, so measure before you choose. See [Sessions and placement](./sessions-and-placement.mdx#choose-between-local-sharded-and-dependent-work).

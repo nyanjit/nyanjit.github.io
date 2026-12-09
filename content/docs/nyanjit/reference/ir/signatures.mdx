@@ -1,0 +1,77 @@
+---
+title: Signatures
+description: How the IR describes the words that cross a call boundary, and how narrow integers are extended there.
+---
+
+An `abi.Signature` lists the words of a call boundary, its `Params` and `Results`. Each word is an `abi.Word{Kind, Bits}`.
+
+| Kind | Meaning |
+|---|---|
+| `abi.WordUnsigned` | An integer of 8, 16, 32 or 64 bits, or `abi.NativeWidth` (see [Native values](./types.mdx#native-values)), that C conventions zero-extend. The zero value. |
+| `abi.WordSigned` | An integer of 8, 16, 32 or 64 bits, or `abi.NativeWidth`, that C conventions sign-extend. |
+| `abi.WordFloat` | An IEEE binary32 or binary64 bit pattern (32 or 64 bits) that travels in a floating point register. |
+| `abi.WordPointer` | A Go pointer, nil or to a live Go object, of the target's pointer width: `abi.NativeWidth`, or 32 or 64 bits. It travels in an integer register (on 386, an ABI0 stack word). C calls and C entry results reject it. A `ContextGoManaged` function keeps it under the [pointer rules](./calls.mdx#go-pointers). |
+
+Lowering returns `ErrInvalidFunction` for a `WordPointer` word of another width, at an entry or a call. The exception is an entry parameter with a `ParameterTypes` entry (`PointerParam`, `ValueParam`, `SliceParam`): a 64-bit host records it at 64 bits, and a 32-bit target lowers it as a 64-bit integer word. Such a cross-lowered program runs only where it was built.
+
+A 128-bit integer is two 64-bit `WordUnsigned` words, low first. A `NativeWidth` word describes a native value. The `abi` functions that take an architecture (`PreflightCall`, `ClassifyEntry`) read it as that architecture's pointer width, and an effect's `Signature` keeps the words as listed.
+
+The IR stays untyped: a word's kind changes only the boundary, never what the body sees. Every entry parameter arrives zero-extended in its register whatever its kind.
+
+## The entry signature
+
+`Program.Signature` describes the entry.
+
+- A nil `Params` is derived as one `WordUnsigned` word per `OpParam` at its width, or a `WordPointer` word for a parameter with a `ParameterTypes` entry.
+- A nil `Results` is derived as one `WordUnsigned` word per returned value, of the widest value at its position over the returns (a 128-bit result is its two halves), or no word for a program without a return. When returns differ in width at a position with an inferred result, the narrower unsigned values are zero-extended to that position's widest width.
+- A listed `Params` has one word per `OpParam` of the parameter's width, and a `WordPointer` for each parameter with a `ParameterTypes` entry.
+- A listed `Results` has at most 32 words, which every return (`Result`/`ResultParts`, or each `TermReturn` step) matches in count and width. Every return returns as many values.
+
+`(*SealedProgram).Signature()` returns the signature with nil lists derived. A lowering's `abi.Report.Signature()` and `execution.CodeOptions.Signature` carry it to execution. `ProgramBuilder.Param(entry, word)` and `ProgramBuilder.Results` list the words as they are declared.
+
+## Several result words
+
+A C boundary (a C entry, `OpCallC`) returns one word. On a 64-bit target it may instead return a 128-bit integer's two 64-bit `WordUnsigned` halves in the integer result pair.
+
+A Go boundary (a Go-ABI entry, `OpCallGo`) returns as many words as Go's register ABI (ABIInternal) returns in registers, in Go's order. Integer and pointer words take the Go integer argument registers from the first, float words take the FP ones from the first, and each word takes the next register of its class, exactly as Go returns a function's results. A struct, string, slice or interface result is its words (see [Calls](./calls.mdx)).
+
+The limits are the target's Go call arguments for integer words and 8 float words. More is `ErrBackendLimit`.
+
+| Architecture | Go integer argument registers |
+|---|---|
+| amd64 | 7 |
+| arm64, riscv64 | 9 |
+| ppc64le | 12 |
+| loong64 | 16 |
+
+On 386 a Go boundary passes everything in its ABI0 stack frame. The arguments sit at their natural offsets (adjacent 8- and 16-bit words share a stack word, as Go packs them), then the results start from the next 4-byte boundary, at most 9 words each way. One result keeps the 8-byte slot after the arguments, which a generated entry writes whole.
+
+<Callout type="warn" title="Verified Go releases">
+  Go's ABIInternal is declared unstable, so several Go result words are verified for Go 1.26 and 1.27 only, like split prologues. Other releases and the `nyanjit_no_split_prologue` build tag keep Go boundaries at one result word (`ErrUnsupported`).
+</Callout>
+
+`OpCallResult` names a call's further results (see [Calls](./calls.mdx#result-words)).
+
+## Extension by kind
+
+Inside a body every narrow integer is zero-extended in its register, which is the C form of a `WordUnsigned` word. At C boundaries lowering adds what each psABI requires of a narrow `WordSigned` word, at both tiers. The boundaries are `OpCallC` (including Go-managed calls through the C gateway and the area bridge) and C-ABI entries. The rules follow the psABIs and what GCC 14 and Clang 19 emit for `signed char`, `short` and `int` on each target.
+
+| Target | `OpCallC` arguments (the caller extends) | C entry results (the callee extends) |
+|---|---|---|
+| amd64 | 8 and 16 bits sign-extended to 64 (Clang's callees rely on the extension to 32 bits) | 8 and 16 bits sign-extended to 64; a 32-bit result is left as the body has it (the upper half is unspecified) |
+| 386 | 8 and 16 bits sign-extended to the 32-bit stack word | 8 and 16 bits sign-extended in `EAX` |
+| arm64 | none (AAPCS64: the callee extends) | 8 and 16 bits sign-extended to 64; a 32-bit result is left as the body has it (the upper half is unspecified) |
+| riscv64, loong64 | 8 and 16 bits sign-extended to 64; every 32-bit argument, of either kind, sign-extended from bit 31 | 8, 16 and 32 bits sign-extended to 64, and a 32-bit `WordUnsigned` result too (callers rely on it) |
+| ppc64le | 8, 16 and 32 bits sign-extended to 64 (callees rely on it) | 8, 16 and 32 bits sign-extended to 64 (callers rely on it) |
+
+Further rules:
+
+- A `WordUnsigned` argument keeps its zero extension. The exception is that riscv64 and loong64 sign-extend 32-bit ones, as their psABIs extend `unsigned int`.
+- A `WordUnsigned` result leaves zero-extended, except a 32-bit one on riscv64 and loong64, which leaves sign-extended from bit 31 for the same reason.
+- `execution.Code.Call` and `CallPair` return a narrow integer result extended by its kind whatever the register holds: a `WordUnsigned` one zero-extended, a `WordSigned` one sign-extended. On 386, `CallPair`'s high word extends it to 64 bits.
+- `Code.CallResults` returns every result word of a Go-ABI function of several results the same way, one native word each (two for a 64-bit word on 386).
+- Where a psABI leaves upper bits unspecified (amd64 and arm64 results, arm64 arguments) the extension is not required: a 32-bit result on those two targets is not extended, and `Code.Call` extends it by the word's kind, so the result a Go caller sees is the same on every target.
+- Incoming values need nothing. A C entry's narrow parameters and an `OpCallC`'s narrow result are zero-extended at their width whatever the other side left above them, so a word's kind never changes what the body sees.
+- Go boundaries (`OpCallGo`, Go-ABI entries) extend nothing. Go's ABI leaves the upper bits unspecified and Go extends at use.
+
+`compile.Func.ZeroExtendedNarrow`, and a `CallEffect` that sets `ZeroExtendedNarrow`, replace these rules between functions that agree on them. Such a function returns narrow results of either kind zero-extended (also 32-bit ones on riscv64 and loong64), and such a call passes narrow arguments of either kind zero-extended (also 32-bit ones on riscv64 and loong64).

@@ -1,0 +1,12 @@
+{
+  "title": "C language",
+  "pages": [
+    "c23",
+    "extensions",
+    "simd",
+    "cleanup-and-unwinding",
+    "setjmp-and-contexts",
+    "signal-safety",
+    "real-world"
+  ]
+}

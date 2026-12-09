@@ -1,0 +1,130 @@
+---
+title: Emitting IR directly
+description: Skip the Builder and feed NyanJIT IR from your own front end with ir.ProgramBuilder.
+---
+
+A front end that already has its own IR, such as a bytecode compiler, a Wasm translator or a query planner in SSA form, can skip the Builder and emit NyanJIT IR directly. The result is the same `*ir.SealedProgram` that `Builder.Finish` returns, and it compiles the same way.
+
+The [IR reference](../reference/ir/index.mdx) specifies every opcode's operands, widths and semantics together with the rules for values, blocks, scopes, variables and predicates. This page shows how to drive `ir.ProgramBuilder` and where it differs from the Builder.
+
+## How it differs from the Builder
+
+| | `nyanjit.Builder` | `ir.ProgramBuilder` |
+| --- | --- | --- |
+| Style | Imperative: `Bind`, `Jump`, `Branch`, `Var`, `Get`, `Set` | SSA: blocks with parameters that incoming edges supply |
+| Values that differ by path | Merge through scoped `Var`s | Merge through block parameters |
+| Operands | `Value` handles | The integer IDs the builder returns |
+| Scopes | `Enter` and `Leave` | Not available (use `Var` in the root scope) |
+| Errors | Deferred to `Finish` | Kept, returned by `Seal` |
+
+The Builder never produces block parameters, with one internal exception. Raw IR keeps them, so an SSA front end can map phi nodes straight onto them. The compiler lowers them with parallel copies on each edge. See [label parameters](../reference/ir/control-flow.mdx#label-parameters).
+
+## A loop with block parameters
+
+```go
+package main
+
+import (
+	"fmt"
+	"log"
+
+	"github.com/nyanjit/nyanjit"
+	"github.com/nyanjit/nyanjit/backend/abi"
+	"github.com/nyanjit/nyanjit/compile"
+	"github.com/nyanjit/nyanjit/ir"
+)
+
+func main() {
+	u64 := abi.Word{Kind: abi.WordUnsigned, Bits: 64}
+
+	// func(n) { acc := 0; for i := n; ; i-- { acc += i; if i-1 == 0 { return acc } } }
+	pb := ir.NewProgramBuilder()
+	entry := pb.Entry()
+	n := pb.Param(entry, u64)
+	zero := pb.Append(entry, ir.Instruction{Op: ir.OpConst, Imm: 0})
+	loop := pb.NewBlock(ir.Scalar(64), ir.Scalar(64)) // parameters: i, acc
+	exit := pb.NewBlock(ir.Scalar(64))                // parameter: the result
+	pb.Jump(entry, loop, n, zero)                     // edge arguments: i = n, acc = 0
+
+	i, acc := pb.BlockParam(loop, 0), pb.BlockParam(loop, 1)
+	one := pb.Append(loop, ir.Instruction{Op: ir.OpConst, Imm: 1})
+	next := pb.Append(loop, ir.Instruction{Op: ir.OpAdd, A: acc, B: i})
+	i2 := pb.Append(loop, ir.Instruction{Op: ir.OpSub, A: i, B: one})
+	pb.Branch(loop,
+		&ir.PredicateExpr{Kind: ir.PredicateCompare, Condition: ir.BranchEqual, Value: i2},
+		exit, []int{next}, // true: leave with the accumulator
+		loop, []int{i2, next}) // false: iterate with new i and acc
+	pb.Return(exit, pb.BlockParam(exit, 0))
+
+	program, err := pb.Seal() // validates and returns *ir.SealedProgram
+	if err != nil {
+		log.Fatal(err)
+	}
+	code, err := nyanjit.Compile(program, compile.TargetSpec{}, compile.Func{ABI: abi.C})
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer code.Close()
+	fmt.Println(code.Call(10)) // 55 <nil>
+}
+```
+
+The pieces:
+
+- `pb.Entry()` is the entry block. It takes no block parameters; `pb.Param(entry, word)` declares a function parameter there and returns its ID. Parameters are numbered in declaration order.
+- `pb.NewBlock(types...)` creates a block with one parameter per type. `pb.BlockParam(b, i)` returns the ID of parameter `i`.
+- `pb.Append(block, ir.Instruction{...})` appends an instruction to an open block and returns its ID. `A`, `B`, `C` and `Args` name earlier instruction IDs. `Bits` zero means 64. For the operand layout of each opcode, see the [IR reference](../reference/ir/index.mdx).
+- Terminators end a block: `Jump(from, to, args...)`, `Branch(from, predicate, ifTrue, trueArgs, ifFalse, falseArgs)`, `Switch(from, selector, cases, otherwise, args...)`, `Return(from, values...)`, `TailCall(from, target, args...)` and `Resume(block, record, value, key)`. Edge arguments supply the destination's block parameters.
+- `pb.Results(words...)` declares the result words every return produces. Without it, each returned value is an unsigned word of its width.
+- `pb.Var(entry, type, initial...)` declares a mutable `Var` in the root scope; `OpGet` and `OpSet` then name it.
+- `pb.Seal()` lays out the blocks reachable from the entry in reverse postorder, so dominating blocks come first, and drops unreachable ones. The builder cannot be used afterwards.
+
+`n` is defined in `entry`, which dominates `exit`, so `exit` could use it directly. The dominance rule is that a value is usable in every block its definition dominates; see [control flow](../reference/ir/control-flow.mdx#the-dominance-rule).
+
+### Switch
+
+`Switch` ends a block with a bounded switch: a selector below `len(cases)` continues at that case, any other value at `otherwise`. Every destination receives the same `args`, so they must declare the same parameter types.
+
+```go
+a, b, other := pb.NewBlock(), pb.NewBlock(), pb.NewBlock()
+pb.Switch(entry, sel, []ir.Block{a, b}, other)
+pb.Return(a, pb.Append(a, ir.Instruction{Op: ir.OpConst, Imm: 100}))
+pb.Return(b, pb.Append(b, ir.Instruction{Op: ir.OpConst, Imm: 200}))
+pb.Return(other, pb.Append(other, ir.Instruction{Op: ir.OpConst, Imm: 999}))
+```
+
+Calling this with 0, 1, 2 and 77 returns 100, 200, 999 and 999.
+
+## Compiling the result
+
+A sealed program from `ProgramBuilder` is compiled exactly like a Builder's: `nyanjit.Compile`, or `compile.Lower` for several targets and tiers. See [Compiler overview](../compiler/overview.mdx) and [Sealed programs](../compiler/sealed-programs.mdx).
+
+A raw `*ir.Program` you fill in field by field is accepted too. It is validated again on every compilation, so seal it once with `ir.Seal` if you compile it repeatedly.
+
+A front end that lowers each block as it produces it can skip whole-program IR and drive [`compile.NewStream`](../compiler/lowering.mdx#streams) with `*ir.Segment` values instead.
+
+## Errors
+
+`Seal` returns a `*ir.ValidationError` for an invalid program, wrapping `ir.ErrInvalidProgram`. Its `Index` is the instruction ID the builder returned, so you can map it back to your own source. Methods that fail earlier, such as an operand that is not a value, keep their first error and return it from `Seal`; after the first error they do nothing and return -1 where they return an ID.
+
+```go
+var ve *ir.ValidationError
+if errors.As(err, &ve) {
+	fmt.Printf("instruction %d (%s): %s\n", ve.Index, ve.Op, ve.Rule)
+}
+```
+
+## Checking a front end
+
+Two packages under `instrument/` help check a front end. They are test tools, and production code should not import them.
+
+- `instrument/irinterp` is a reference interpreter. `irinterp.Run(program, args, nil)` executes a sealed program directly from its instructions, with the semantics the backends implement, and `Result.Matches(got, 0)` compares a native result with its rules, allowing for unspecified NaN payloads.
+- `instrument/irconform` is a conformance suite. `irconform.Check(t, target, c)` compiles a case for a target, runs it natively and in the interpreter, and compares results and any memory the program writes.
+
+```go
+want, err := irinterp.Run(program, []uint64{10}, nil)
+got, _ := code.Call(10)
+fmt.Println(want.Matches(uint64(got), 0))
+```
+
+For a complete bytecode front end, see [`examples/stackvm/ir.go`](https://github.com/nyanjit/nyanjit/blob/main/examples/stackvm/ir.go), which compiles the same programs with `ir.ProgramBuilder` and with the [backend module](./backend-module.mdx) alone (`go run ./examples/stackvm -frontend ir`).

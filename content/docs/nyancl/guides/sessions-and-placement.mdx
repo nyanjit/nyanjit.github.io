@@ -1,0 +1,242 @@
+---
+title: Sessions and placement
+description: Open a supervisor scope, create sessions from a topology of devices, pin work to a device or let a policy choose, and queue work with buffers and events.
+---
+
+Everything in NyanCL runs inside a **session**. A session owns buffers, prepared plans and a work queue for a set of named devices. This page covers how to open sessions, how work gets assigned to a device, and how to queue work that depends on earlier work.
+
+## Open a scope
+
+`cl.Open(ctx, callback)` creates a fresh supervisor, runs your callback and cleans up when it returns:
+
+```go
+err := cl.Open(ctx, func(ctx context.Context, factory cl.SessionFactory) error {
+    session, err := factory(nil, nil)
+    if err != nil {
+        return err
+    }
+    return session.Execute(ctx, command)
+})
+```
+
+Rules for the scope:
+
+- Use the callback's `ctx` for your operations so that work sees cancellation.
+- On return or panic, the supervisor cancels that context, drains admitted work and closes every session that is still open. Cleanup errors are joined to the callback's error.
+- The `factory` expires when the callback ends. It can create sessions concurrently.
+- To run several scopes one after another, keep one `sv := cl.NewSupervisor()` and call `sv.Open(ctx, callback)` each time. A supervisor rejects overlapping scopes, so use separate supervisors for concurrent ones.
+- Close a session early with `session.Close()` when you must release a resource such as a caller-owned CUDA group inside the callback. If `Close` returns an error, keep the handle and retry.
+
+## Topology and placement policy
+
+The factory takes two arguments, `factory(topology, planner)`.
+
+A **topology** is a `cl.Topology`, a map from endpoint name to device. A nil topology selects the built-in CPU:
+
+```go
+import (
+    "github.com/nyanjit/nyancl/cpu"
+    "github.com/nyanjit/nyancl/gpu/cuda"
+)
+
+topology := cl.Topology{"host": cpu.Device{}, "gpu": cuda.Device{Device: 0}}
+session, err := factory(topology, nil)
+```
+
+- The factory takes a snapshot of the named bindings. Unnamed endpoints, nil devices and explicit empty topologies are errors.
+- Devices initialize lazily, on first use. Keep each device usable until the session closes.
+- `session.Capabilities()` reports the backend, ordinal and supported features of the selected endpoint. For a session with several endpoints and nothing pinned, it returns the zero value.
+- A custom device implements `cl.Device` and a `Capabilities() (cl.Capabilities, error)` method.
+
+A **planner** is a function that picks an endpoint:
+
+```go
+type Planner func(ctx context.Context, candidates map[string]Capabilities,
+    cmd Command, graph *program.Graph) (string, error)
+```
+
+It receives a private copy of the capabilities of the eligible endpoints, and the command or program being placed. It returns the endpoint name. Keep it safe for concurrent use and do not call back into the session from it.
+
+- With one eligible endpoint, you need no planner.
+- With several, a nil planner is an error: `cl: planner required to choose among [first second]`.
+- A planner that returns a name that is not eligible gets an error.
+- A driver error never triggers an implicit CPU fallback.
+
+Here is a policy that always picks the endpoint named `gpu`:
+
+```go
+choose := func(ctx context.Context, candidates map[string]cl.Capabilities,
+    cmd cl.Command, graph *program.Graph) (string, error) {
+    return "gpu", nil
+}
+session, err := factory(topology, choose)
+```
+
+### Choosing between endpoints
+
+Each prepared program chooses once, when you prepare it. Replays use the same device, weights and state. A queued command picks before it is enqueued. Placement also checks eligibility: an endpoint must support the work (for example resident plans, indexed state or FP64 loops), or it is not offered to the planner.
+
+For a resident tensor program, the `distributed` package has `ProgramPlanner(profile, plugin)`. It evaluates the CPU and accelerator layouts separately, using a snapshot of a planner topology with measured costs, memory budgets and links between endpoints. The endpoint names in the profile must match the session's. Recalibrate the profile when you change the graph or the device schedule.
+
+## Pin work to an endpoint
+
+When you already know where something should run, use `session.On(name)`:
+
+```go
+host, err := session.On("host")
+if err != nil {
+    return err
+}
+gpu, err := session.On("gpu")
+if err != nil {
+    return err
+}
+```
+
+A view selects a single device for `Execute`, `Submit`, `Prepare` and `PrepareProgram`. It bypasses the planner. Device validation still applies.
+
+- A view shares the session's queue and buffer registry, so a queued producer and consumer can share an allocation across views without calling `Transfer`. Drivers may still stage inputs and outputs.
+- A view cannot switch to a sibling endpoint.
+- `Close` on a view does nothing. Close the owning session, which drains all views and their plans.
+
+## Queues, buffers and events
+
+`Execute` is synchronous. For overlapping work, upload data into session-owned **buffers**, `Submit` kernels that use them and wait on **events**.
+
+```go
+a, _ := s.Upload(ctx, cl.View{Tensor: x})   // snapshots x, which you can reuse at once
+b, _ := s.Upload(ctx, cl.View{Tensor: y})
+c, _ := s.Upload(ctx, cl.View{Tensor: z})
+k := cl.Kernel{Source: add, Grid: []int{1}, Constants: map[string]int{"N": 3}}
+done, err := s.Submit(ctx, k, map[string]*cl.Buffer{"A": a, "B": b, "C": c})
+if err != nil {
+    return err
+}
+if err := done.Wait(ctx); err != nil {
+    return err
+}
+err = c.Download(ctx, cl.View{Tensor: out}) // copy the result into your tensor
+```
+
+(Error handling is shortened for the example.) With FP32 vectors `[1,2,3]` and `[10,20,30]` and a pointwise add kernel, `out` becomes `[11,22,33]`.
+
+How it works:
+
+- `Upload` snapshots a `cl.View` into a dense, session-owned host buffer. A `View` is a `cl.Tensor` plus an `Offset` and `Strides`, both counted in elements (including single nibbles for FP4). Nil strides mean dense row-major. For a non-empty view, strides must be positive and address distinct elements. Block-scaled formats need a dense, complete tensor so each scale stays with its block.
+- `Download` validates the destination before it changes anything, and it preserves padding in a strided destination.
+- `Transfer(ctx, src, after...)` copies a buffer into another session, after the source's outstanding writers and any events you list. The copy is synchronous and goes through the host. Direct use of another session's buffer or event is rejected.
+- `Submit` queues a tensor launch and returns an `*Event`. Payload checks and execution errors reach `Event.Wait`. `Wait` can be called repeatedly, and cancelling a wait leaves the work running.
+- `Prepared.Submit` and `SubmitAt` queue a run of a prepared tensor or graph plan on owned buffers. Bound slice commands and loops stay synchronous.
+
+Ordering is automatic. The scheduler orders each read after earlier writes to the same allocation and each write after earlier readers and writers, counting whole allocations including scale storage. Independent plans and disjoint buffers can run concurrently, but each prepared plan serializes its own submissions. Wait for queued runs before mixing them with direct synchronous calls on the same plan.
+
+A failed prerequisite suppresses the work that depends on it. A completed failure retires, so a later fresh submission can retry. Pass an explicit event when a failure must propagate even though the producer has finished, and check every event's result.
+
+Closing a buffer or plan drains its queued users. `Session.Close` stops accepting work, drains it and releases the rest.
+
+## Choose between local, sharded and dependent work
+
+Decide by the dependency between work items. Two independent simulations can run to completion on different devices. Two consecutive steps of one simulation need the previous state, so splitting them adds communication to every step.
+
+| Workload | Use | Who decides where it runs |
+|---|---|---|
+| One command on the CPU | `factory(nil, nil)` | The CPU is the only endpoint. |
+| One command on a particular device | `session.On(name)` | You choose an endpoint by name. |
+| One program with several eligible devices | A session planner | The policy picks one endpoint when the program is prepared. |
+| Many independent targets | The `distributed` package and `distributed/planner` | A planner proposes how many targets each endpoint gets. |
+| Tasks that consume earlier outputs | `distributed.RunGraph` | The planner schedules tasks subject to dependencies, slots and links. |
+
+A session topology binds names to device implementations. A **planner topology** describes costs, memory and connectivity. Match the names when you bind a plan to real devices. `planner.Resolve` returns a checked graph and an estimated schedule. Planning alone launches nothing. Your code still runs the work.
+
+### Try a placement policy without hardware
+
+This program uses synthetic timings and two logical endpoints. It opens no network connection. It asks how to divide 32 independent jobs between a local device and a peer. The adaptive policy starts with the split that measured fastest in calibration and steps down toward the local device as slow batches are observed.
+
+```go title="main.go"
+package main
+
+import (
+    "context"
+    "fmt"
+    "log"
+    "slices"
+    "time"
+
+    "github.com/nyanjit/nyancl/distributed/planner"
+)
+
+func main() {
+    const ms = time.Millisecond
+    node := func(id string) planner.Node {
+        return planner.Node{
+            ID: id, Slots: 1, MemoryPerSlot: 1 << 20,
+            Profiles: map[string]planner.Cost{"simulation": {}},
+        }
+    }
+    link := func(from, to string) planner.Link {
+        return planner.Link{From: from, To: to, Latency: ms, BytesPerSecond: 100000000}
+    }
+    request := planner.Request{
+        Topology: planner.Topology{
+            Coordinator: "local", Profile: "simulation",
+            Endpoints: []string{"local", "peer"},
+            Nodes: []planner.Node{node("local"), node("peer")},
+            Links: []planner.Link{link("local", "peer"), link("peer", "local")},
+        },
+        Targets: 32, Limits: []int{32, 32},
+        InputPerTarget: 4, OutputPerTarget: 36, SharedBytes: 8,
+    }
+    trial := func(remote int, elapsed time.Duration) planner.Trial {
+        return planner.Trial{
+            Shards: []planner.Shard{
+                {Node: "local", Count: 32 - remote},
+                {Node: "peer", Count: remote},
+            },
+            Local: slices.Repeat([]time.Duration{240 * ms}, 20),
+            Split: slices.Repeat([]time.Duration{elapsed}, 20),
+        }
+    }
+    policy, err := planner.NewAdaptive(request, 100, []planner.Trial{
+        trial(3, 218*ms), trial(1, 233*ms),
+    })
+    if err != nil {
+        log.Fatal(err)
+    }
+
+    ctx := context.Background()
+    for batch, elapsed := range []time.Duration{260 * ms, 270 * ms, 250 * ms, 245 * ms, 240 * ms} {
+        graph, _, err := planner.Resolve(ctx, request, policy)
+        if err != nil {
+            log.Fatal(err)
+        }
+        fmt.Printf("batch %d: %v\n", batch+1, graph.Shards)
+        if err := policy.Observe(graph, elapsed); err != nil {
+            log.Fatal(err)
+        }
+    }
+}
+```
+
+```text
+batch 1: [{local 29} {peer 3}]
+batch 2: [{local 29} {peer 3}]
+batch 3: [{local 31} {peer 1}]
+batch 4: [{local 31} {peer 1}]
+batch 5: [{local 32}]
+```
+
+Each batch you would run the shards that `Resolve` returns, then pass the graph and the measured wall time to `Observe`. Here the first two batches are slower than the local baseline of 240 ms, so the policy steps down to the next smaller measured split, and after two more slow batches it moves all the work to the coordinator. The policy never increases remote work on its own, so recalibrate after a route or workload change. Use a fixed local placement if even a single remote stall would break a deadline.
+
+To replace the synthetic numbers:
+
+1. Define a target: work that can finish independently, such as one trajectory or one output row.
+2. Measure the full batch, alternating local and split runs for at least 20 pairs. Record wall time through the last result, including transfers and waits.
+3. Budget preparation. The second argument of `NewAdaptive` is the expected number of batches. Set each trial's `Setup` to its one-time cost, so that a split that saves little per batch is not chosen for a short run.
+4. Dispatch the shards from `Resolve`, call `Observe` after each success, and resolve again before the next batch. A graph that is already prepared keeps its placement until you replace it.
+
+## Several devices and processes
+
+- The `distributed` package partitions independent rows across local sessions and gRPC workers. `distributed.GEMV` splits the output rows of a matrix-vector product. Each worker computes its rows in the same column order, the caller waits for every started worker, and results are published only after all succeed.
+- A worker is a gRPC server around a session, registered with `distributed.Register(srv, distributed.Local(session))`. Configure credentials, authentication and limits on the server, and use deadlines on the caller. Use trusted endpoints.
+- The worker protocol sends the assigned weights and the full input on every call. There is no distributed mutable-state protocol, so keep workers stateless. A timeout leaves completion on the server uncertain, and nothing is replayed automatically.
+- NyanCL never splits a reduction implicitly across devices.

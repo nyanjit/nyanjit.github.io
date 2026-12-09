@@ -1,0 +1,56 @@
+---
+title: Nemotron Nano 9B v2
+description: Run the Nemotron Nano 9B v2 hybrid Mamba-2 and attention model on the CPU or on a CUDA GPU.
+---
+
+NVIDIA Nemotron Nano 9B v2 is a hybrid model: 56 blocks mixing Mamba-2 state-space layers, squared-ReLU MLPs and grouped-query attention. Nyanfer runs it from the original BF16 checkpoint on the CPU, and on CUDA with `-cuda`.
+
+## Checkpoint
+
+Use the BF16 safetensors checkpoint with `config.json` and `tokenizer.json`. The executor checks the configuration (`model_type` `nemotron_h`, its layer pattern, head counts and state sizes) and rejects other Nemotron-H variants.
+
+## Run on the CPU
+
+```sh
+./nyanfer -model /path/to/nemotron-nano-9b-v2 \
+  -text 'The meeting was rescheduled for Thursday afternoon.' -generate 16
+```
+
+`-text` is a completion prefix, not a chat turn: Nyanfer puts a beginning-of-sequence token in front and the model continues the text. Output stops at an end token or after `-generate` tokens.
+
+With `-prompt` the IDs are used as given:
+
+```sh
+./nyanfer -model /path/to/nemotron-nano-9b-v2 \
+  -prompt 1,7493,1395,1032,1050,1867,1032,1050,1063 -generate 3
+```
+
+## Run on CUDA
+
+Build with `-tags cuda`, then add `-cuda`:
+
+```sh
+go run -tags cuda ./cmd/nyanfer -cuda -model /path/to/nemotron-nano-9b-v2 \
+  -text 'The meeting was rescheduled for Thursday afternoon.' -generate 3
+```
+
+On CUDA the BF16 projection weights, vocabulary head, Mamba-2 layers, attention, normalization and residual additions run on the GPU. The KV cache, Mamba history and selective state stay in GPU memory. Token embeddings are gathered on the host, and greedy selection reads the final logits on the CPU.
+
+### BF16 tensor cores
+
+On GPUs of compute capability 12.0 and 12.1 (SM120 and SM121), add `-tensor-bf16` to use BF16 tensor cores for eligible projections:
+
+```sh
+go run -tags cuda ./cmd/nyanfer -cuda -tensor-bf16 -model /path/to/nemotron-nano-9b-v2 \
+  -text 'The meeting was rescheduled for Thursday afternoon.' -generate 16
+```
+
+This rounds the inputs of the Mamba, MLP, attention Q and output projections and of the vocabulary head to BF16. Accumulation, residuals and recurrent state stay in FP32. The rounding can change the generated tokens, so the default keeps FP32 inputs. `-tensor-bf16` is rejected unless you also pass `-cuda` with a Nemotron checkpoint.
+
+## Memory and limits
+
+Each process prepares the whole model in memory, so plan for tens of GiB. Requests are limited to 131,072 positions on the CPU. On CUDA, long contexts need attention scratch that grows with the requested capacity and is capped by a 256 MiB program limit. A request that exceeds it fails while the session is prepared.
+
+## Using it from Go
+
+The executor is an internal package of the module, so it is not importable from other modules. Inside the repository the flow is `Open(ctx, dir)` once, then `model.NewSession(capacity)` per sequence, with `Prefill`, `Advance` and `Decode` on the session. For CUDA use `nemotron.OpenCUDA` (or `OpenTensorCUDA` for the tensor-core mode).

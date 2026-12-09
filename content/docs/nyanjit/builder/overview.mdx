@@ -1,0 +1,133 @@
+---
+title: Builder overview
+description: How the nyanjit.Builder models a function, what Finish does, and what the generated code looks like.
+---
+
+The `nyanjit.Builder` describes one function. It records values and control flow independently of the target machine, so one description can be compiled for amd64, arm64 and the other supported architectures. You call methods in program order; the Builder checks each call, and `Finish` validates the whole function.
+
+This guide has one page per topic:
+
+| Page | Topic |
+| --- | --- |
+| [Values](./values.mdx) | Value types, parameters, constants, casts, and deferred expressions. |
+| [Control flow](./control-flow.mdx) | Labels, blocks, variables, scopes and `Switch`. |
+| [Arithmetic](./arithmetic.mdx) | Predicates, integer widths and shifts, division, floating point. |
+| [Memory and data](./memory-and-data.mdx) | Loads, stores, atomics, `Data` views, stack data and captured Go memory. |
+| [Calling Go code](./calling-go.mdx) | `CallGo`, `Call` with the Go ABI, managed frames. |
+| [FFI and system calls](./ffi.mdx) | `CallC`, `Syscall`, tail calls, signatures. |
+| [ABI and architecture configuration](./abi.mdx) | Call contexts, stack policy, argument and result words, per-target notes. |
+| [SIMD](./simd.mdx) | Vectors, masks and lane operations. |
+
+## The model
+
+A function is a graph of **blocks** that contain instructions. The Builder starts in an implicit entry block. Each of these ends a block and starts a new one: a [label](./control-flow.mdx#labels-and-blocks) bound with `Bind`, a `Jump`, a `Branch` (whose false path continues in a new block), a `Switch` or a `Return`.
+
+Each operation returns a `nyanjit.Value`, a handle to a typed result. A value is defined once and is usable in every block its definition dominates, which means every block that can only be reached through the definition. Values that differ by path are merged through [`Var`s](./control-flow.mdx#variables), the Builder's mutable storage. You never write phi nodes. If your front end is SSA already, you can [emit raw IR](../advanced/raw-ir.mdx) instead, whose blocks take parameters.
+
+Operations come in two kinds:
+
+- **Ordered operations**: loads, stores, atomics, calls, system calls, `Get` and `Set` on variables. They execute in the order you call them.
+- **Pure expressions**: arithmetic and constants. `Add`, `Sub`, `Mul`, `And`, `Or`, `Xor`, `FAdd`... on `Value`s (for example `base.Add(index.MulConst(8))`) compose a tree that is materialized where it is used, so the target can pick instructions and addressing modes. See [Values](./values.mdx#deferred-expressions).
+
+Values from different Builders cannot be mixed.
+
+## Finishing a function
+
+A typical program ends with `Finish`:
+
+```go
+program, err := b.Finish()
+```
+
+`Finish` consumes the Builder. It returns the first construction error, if any, or validates the function and returns an immutable `*ir.SealedProgram`. Errors you can expect:
+
+| Error | Cause |
+| --- | --- |
+| Wraps `compile.ErrInvalidFunction` | Misuse: an unbound label, an open scope, a value used outside its scope, mixed widths, operands from another Builder, a second `Finish`. |
+| `*ir.ValidationError` (also matches `ErrInvalidFunction`) | The program violates a rule, for example a value is used where its definition does not dominate the use. |
+| `*compile.LimitError` wrapping `compile.ErrBackendLimit` | A limit the Builder checks itself: entry parameters, call or system-call arguments, predicate size above `ir.MaxPredicateNodes` (16,384). |
+
+The Builder does not return an error from every call. Once an operation fails, it records the first error, makes later operations no-ops and returns invalid values; `Finish` reports the error. Check `err` after `Finish`, not after every call. The lower-level `builder` package returns an error from each call instead; see [Packages](../reference/packages.mdx).
+
+A sealed program is immutable and can be compiled as often as you like. [Compile](../getting-started.mdx#what-each-step-does) it with `nyanjit.Compile` to get a callable `*execution.Code`, or lower it yourself with `compile.Lower` to get a listing, a report or relocatable bytes. See [Sealed programs](../compiler/sealed-programs.mdx) and [Lowering](../compiler/lowering.mdx).
+
+### Binding a Builder to a target
+
+`nyanjit.NewBuilderFor(target, f)` creates a Builder that lowers each block as you build it, which compiles faster for programs generated on the fly. It ends with `Lower()` instead of `Finish()`:
+
+```go
+target, err := compile.NewTarget(compile.TargetSpec{Tier: compile.TierBaseline})
+if err != nil { log.Fatal(err) }
+b := nyanjit.NewBuilderFor(target, compile.Func{ABI: abi.C})
+b.Return(b.Add(b.ParamNative(), b.ParamNative()))
+unit, err := b.Lower()
+if err != nil { log.Fatal(err) }
+template, err := unit.Template()
+if err != nil { log.Fatal(err) }
+code, err := template.Bind(nil)
+```
+
+Everything in this guide works with either kind of Builder. A bound Builder refuses `Data` views and cells when the target's pointer width differs from this process's. [Tiers](../compiler/tiers.mdx) explains the two lowering tiers.
+
+## What the compiler generates
+
+These listings come from `compile.Lower` for explicit amd64 and arm64 targets with the C ABI, using the default optimized tier. Byte offsets are shown. Both use destination-first syntax; amd64 uses Intel syntax and arm64 prefixes immediates with `#`. The C ABI passes integer arguments in `RDI` and `RSI` on amd64 and `X0`, `X1`, `X2` on arm64, and returns results in `RAX` and `X0`. Register choices and instruction sequences are decided by the compiler and may change between releases; read them for orientation, not as a contract.
+
+<Tabs items={['amd64', 'arm64']}>
+<Tab value="amd64">
+
+| Builder snippet | Listing |
+| --- | --- |
+| `b.Return(b.Const(42))` | `mov EAX, 0x2a` / `ret` |
+| `b.Return(b.Add(b.Param(), b.Param()))` | `lea RCX, [RDI + RSI*1]` / `mov RAX, RCX` / `ret` |
+| `b.Return(b.Add(b.Param(), b.Const(7)))` | `lea RCX, [RDI + 7]` / `mov RAX, RCX` / `ret` |
+| `base, index := b.Param(), b.Param()`<br />`b.Return(b.Load64(base.Add(index.MulConst(8)).Add(b.Literal(16))))` | `lea RCX, [RDI + RSI*8]` / `mov RCX, qword ptr [RCX + 16]` / `mov RAX, RCX` / `ret` |
+| `b.Return(b.Select(c, x, y))` with three `b.Param()` | `mov RCX, RDX` / `test RDI, RDI` / `cmovne RCX, RSI` / `mov RAX, RCX` / `ret` |
+| `b.Return(b.FAdd(b.ParamBits(64), b.ParamBits(64)))` | `movq xmm1, RDI` / `movq xmm2, RSI` / `addsd xmm1, xmm2` / `movq RAX, xmm1` / `ret` |
+
+</Tab>
+<Tab value="arm64">
+
+| Builder snippet | Listing |
+| --- | --- |
+| `b.Return(b.Const(42))` | `movz X0, #0x2a` / `ret` |
+| `b.Return(b.Add(b.Param(), b.Param()))` | `add X0, X0, X1` / `ret` |
+| `b.Return(b.Add(b.Param(), b.Const(7)))` | `add X0, X0, #7` / `ret` |
+| `base, index := b.Param(), b.Param()`<br />`b.Return(b.Load64(base.Add(index.MulConst(8)).Add(b.Literal(16))))` | `add X0, X0, X1, lsl #3` / `ldr X0, [X0, #16]` / `ret` |
+| `b.Return(b.Select(c, x, y))` with three `b.Param()` | `cmp X0, #0` / `csel X0, X1, X2, ne` / `ret` |
+| `b.Return(b.FAdd(b.ParamBits(64), b.ParamBits(64)))` | `fmov D0, X0` / `fmov D1, X1` / `fadd D0, D0, D1` / `fmov X0, D0` / `ret` |
+
+</Tab>
+</Tabs>
+
+Notice three things:
+
+- A constant becomes an immediate operand where the instruction allows one.
+- The scaled-index expression folds into addressing on both targets: amd64 uses `lea` and a displacement, arm64 uses a shifted-register add and `ldr` with an offset.
+- A select on one comparison compiles to a compare and a conditional move (`CMOVcc` or `CSEL`; `isel` on ppc64le) instead of a branch.
+
+Floating point values are IEEE bit patterns in ordinary values. By default they travel through integer registers at the function boundary, so the last row moves them into floating point registers for the addition and back. Declare `abi.WordFloat` words to pass floating point values in floating point registers; see [FFI and system calls](./ffi.mdx#call-boundaries-and-signatures).
+
+To print listings like these yourself, see [Getting started](../getting-started.mdx#look-at-the-machine-code) and [Listings](../compiler/listings.mdx).
+
+## A worked example
+
+This function returns the signed maximum of two native-width integers. Both arms need the parameters, which the entry block defines and therefore dominates both arms, and a `Var` carries the result:
+
+```go
+b := nyanjit.NewBuilder()
+x, y := b.ParamNative(), b.ParamNative()
+r := b.Var(y)
+pickX, done := b.NewLabel(), b.NewLabel()
+b.Branch(b.Compare(x, ir.BranchGreater, y), pickX)
+b.Jump(done)
+b.Bind(pickX)
+b.Set(r, x) // x dominates this block
+b.Bind(done) // implicit edge from the open block
+b.Return(b.Get(r))
+program, err := b.Finish()
+```
+
+Compiled with `compile.Func{ABI: abi.C}`, `code.Call(3, 9)` and `code.Call(9, 3)` both return `9`. Because native words are unsigned, `code.Call(^uintptr(0), 5)` (minus one and five) returns `5`, the signed maximum.
+
+Continue with [Values](./values.mdx).

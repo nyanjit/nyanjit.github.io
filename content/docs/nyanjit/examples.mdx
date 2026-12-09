@@ -1,0 +1,298 @@
+---
+title: Examples
+description: A guided tour of the example programs shipped in the NyanJIT repository, with how to run each one.
+---
+
+The repository's `examples/` directory contains small programs that each show one slice of the library. Clone the repository and run them from its root:
+
+```sh
+git clone https://github.com/nyanjit/nyanjit
+cd nyanjit
+go run ./examples/add
+```
+
+| Example | Run | Shows |
+| --- | --- | --- |
+| [add](#add) | `go run ./examples/add` | Builder, lowering, binding and `Code.Call`. |
+| [scopes](#scopes) | `go run ./examples/scopes` | `Enter` and `Leave`, temporary lifetimes, exporting a value. |
+| [aggregates](#aggregates) | `go run ./examples/aggregates` | Struct, array and slice parameters through `Data` views. |
+| [sha256](#sha256) | `go run ./examples/sha256` | Four SHA-256 messages in parallel SIMD lanes. |
+| [dctlogo](#dctlogo) | `go run ./examples/dctlogo` | Generated floating point code with loops, `FSqrt` and `FCos`. |
+| [elfwrite](#elfwrite) | `go run ./examples/elfwrite /tmp/elfwrite` | A standalone Linux executable and its assembly listing. |
+| [snake](#snake) | `go run ./examples/snake` | Game rules built from labels and predicates. |
+| [snake_termbox](#snake_termbox) | `go -C examples/snake_termbox run .` | Generated code calling Go functions through the managed-call path. |
+| [stackvm](#stackvm) | `go run ./examples/stackvm` | A stack bytecode compiled through two different front ends. |
+| [barriers](#barriers) | `go run ./examples/barriers` | Memory and speculation barriers across targets. |
+| [vectors](#vectors) | `go run ./examples/vectors` | AXPY over `int16` slices in `Vec(8, 16)` lanes, with and without native vectors. |
+| [writebarrier](#writebarrier) | `go run -tags nyanjit_go_write_barrier ./examples/writebarrier` | `StorePointer` reversing a Go linked list while the collector runs. |
+| [preemption](#preemption) | `go run ./examples/preemption` | An async-safe scope that lets the runtime preempt a call-free loop. |
+| [checkpoints](#checkpoints) | `go run ./examples/checkpoints` | `Checkpoint` and `Resume` as setjmp and longjmp. |
+| [unwind](#unwind) | `go run ./examples/unwind` | A function's frame table and the `.eh_frame` records it encodes to. |
+
+The examples run on Linux. `snake_termbox` is a separate Go module so that its terminal dependency stays out of the library module.
+
+## add
+
+The smallest complete program. It differs from the one in [Getting started](./getting-started.mdx) by spelling out the steps that `nyanjit.Compile` performs, so you can see where the target, the lowering and the binding each come from:
+
+```go
+target, err := compile.NewTarget(compile.TargetSpec{})
+unit, err := compile.Lower(target, program, compile.Func{ABI: abi.C})
+template, err := unit.Template()
+code, err := template.Bind(nil)
+defer code.Close()
+
+result, err := code.Call(20, 22) // 42
+```
+
+Keep the `Target` and reuse it when you compile many functions: it caches the resolved CPU profile and pools reusable compilation buffers. See [Targets](./compiler/targets.mdx) and [Lowering](./compiler/lowering.mdx).
+
+## scopes
+
+`Enter` and `Leave` bound the lifetimes of values and variables. This function computes `(x + 2) * 3 + x`; the intermediate `shifted` value expires at `Leave`, and only `scaled` is exported to the enclosing scope:
+
+```go
+x := b.ParamNative()
+b.Enter()
+shifted := b.Add(x, b.ConstNative(2))
+scaled := b.Mul(shifted, b.ConstNative(3))
+b.Leave(scaled) // export scaled; shifted and the constants expire
+b.Return(b.Add(scaled, x))
+```
+
+Calling it with 9 prints `42`. Using `shifted` after `Leave` makes `Finish` fail with an `*ir.ValidationError`. See [Scopes](./builder/scopes.mdx).
+
+## aggregates
+
+Passes a struct, an output array and a slice into generated code, loops over the struct's slice with a bounds-checked `Index`, and writes back to both the struct's slice elements and the output array:
+
+```go
+type Item struct {
+	ID    uint32
+	Score float64
+}
+type Args struct {
+	Bonus uint32
+	Items []Item
+}
+
+b := n.NewBuilder()
+args := n.ValueParam[Args](b)        // read-only root, shared writable slice backing array
+output := n.PointerParam[[2]uint64](b)
+ids := n.SliceParam[uint32](b)
+items := args.At("Items")
+// ... a loop: elem := items.Index(b.Get(index), done)
+//     elem.At("Score").Store(b.FAdd(elem.Field("Score"), b.Float64(1)))
+```
+
+The program prints `sum=42, output=[42 3], scores=2.5/3.5`. See [Calling generated code from Go](./calling-from-go.mdx#struct-array-and-slice-parameters) and [Memory and data](./builder/memory-and-data.mdx).
+
+## sha256
+
+Computes up to four independent SHA-256 digests at once, one per lane of an `ir.Vec(4, 32)` vector. Go handles padding and block iteration; the Builder emits the whole message schedule, 64 rounds and state feed-forward as straight-line vector code. Rotations and shifts are the portable `RotateRight` and `ShiftRight` operations, which lower to native SSE2, NEON or LSX instructions where the target has them:
+
+```go
+sigma := func(x nyanjit.Value, a, c, shift uint8) nyanjit.Value {
+	return b.Xor(b.Xor(b.RotateRight(x, a), b.RotateRight(x, c)), b.ShiftRight(x, shift))
+}
+```
+
+```sh
+go run ./examples/sha256                          # four sample messages
+go run ./examples/sha256 abc "a second message"   # your own messages
+go run ./examples/sha256 -scalar abc              # force scalar lanes
+go run ./examples/sha256 -assembly amd64          # print the listing for a target
+```
+
+```text
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  ""
+ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  "abc"
+```
+
+The example also shows `Enter`/`Leave` pairs that materialize each round's results so temporaries do not pile up. See [SIMD](./builder/simd.mdx).
+
+## dctlogo
+
+Reconstructs a small logo image from its discrete cosine transform coefficients. Go prints the pixels; one generated function runs the whole inverse transform in double precision, with a nested loop over pixels and coefficients, `FSqrt` for the normalization, `FCos` for the angle, and a cosine recurrence for the inner loop. The output is the logo as terminal block characters.
+
+The function takes pointers to the sample output and the coefficient array as native parameters and returns zero:
+
+```go
+output := b.ParamNative()
+base := b.ParamNative()
+n := b.Float64(sampleCount)
+dcScale := b.FDiv(b.Float64(1), b.FSqrt(n))
+// ... nested loops built with Var, Branch and Jump ...
+cosine := b.FCos(b.FMul(b.Get(position), angleStep))
+```
+
+It is compiled with `ContextForeign` and a platform stack, and called with `execution.Words(&samples[0], &coefficients[0])`, which keeps both slices alive for the call. See [Arithmetic](./builder/arithmetic.mdx#floating-point) and [ABI and architecture configuration](./builder/abi.mdx).
+
+## elfwrite
+
+Emits a standalone Linux executable whose only job is a `write(1, ...)` system call, plus an assembly listing next to it:
+
+```sh
+go run ./examples/elfwrite /tmp/elfwrite
+/tmp/elfwrite        # hello from generated Linux code
+cat /tmp/elfwrite.s  # the generated instructions
+```
+
+The generated function is `ContextExternal`, since it runs in another process and may make system calls. It is lowered, then its template is turned into bytes rather than bound into this process:
+
+```go
+b.Syscall(number, fd, buffer, length)
+b.Return(b.Const(0))
+// ...
+unit, err := compile.Lower(target, program, compile.Func{
+	ABI: abi.C, Context: compile.ContextExternal,
+	Stack: compile.StackPolicy{Practice: abi.StackPlatform, BytesAvailable: 4096},
+})
+assembly, err := unit.Listing()
+template, err := unit.Template()
+code, err := template.Bytes(nil)
+```
+
+The example then wraps the bytes in a minimal ELF image (`linuxelf.go`). See [FFI and system calls](./builder/ffi.mdx#system-calls) and [Symbols and errors](./compiler/symbols-and-errors.mdx).
+
+## snake
+
+The rules of a snake game, generated: reading a key from a buffer, choosing a direction, moving the head, eating food, shifting the body, placing new food and detecting a win or a loss. Go does only terminal input and output. It is written almost entirely with labels, `Branch` and `CompareImmediate`, and shows how to build a state machine without structured control flow:
+
+```go
+branch := func(value nyanjit.Value, immediate int64, condition ir.BranchCondition, yes, no nyanjit.Label) {
+	predicate := b.CompareImmediate(b.CastUnsigned(value, 8), condition, immediate)
+	b.Branch(predicate, yes)
+	b.Jump(no)
+}
+// ...
+quitLower := b.CompareImmediate(key, ir.BranchEqual, 'q')
+quitUpper := b.CompareImmediate(key, ir.BranchEqual, 'Q')
+b.Branch(quitLower.Or(quitUpper), quit)
+```
+
+Run it, then type `w`, `a`, `s` or `d` followed by Enter to move, and `q` to quit. See [Control flow](./builder/control-flow.mdx).
+
+## snake_termbox
+
+The same game with the loop, input handling, rules and rendering all generated, and small Go functions as the bridge to the [termbox-go](https://github.com/nsf/termbox-go) terminal library. Generated code calls those Go functions with `CallGo`, and is compiled as a Go-managed function so that the Go runtime can grow the stack, schedule and collect garbage while generated frames are on the stack:
+
+```go
+unit, err := compile.Lower(target, program, compile.Func{
+	ABI: abi.Go, Context: compile.ContextGoManaged,
+	Stack: compile.StackPolicy{Practice: abi.StackPlatform, BytesAvailable: 240}, AssumePointerFree: true,
+})
+template, err := unit.Template()
+loop, err := template.Bind(execution.Symbols{
+	"board": base, "segments": base + segmentsAt, "state": base + stateAt,
+	"direction": uint64(reflect.ValueOf(directionForEvent).Pointer()),
+})
+```
+
+The game memory and the address of a Go function are supplied at bind time as symbols (`b.Symbol("state")`). Run it in a terminal with the arrow keys and Esc:
+
+```sh
+go -C examples/snake_termbox run .
+```
+
+It supports Linux on amd64, arm64 and riscv64. See [Calling Go code](./builder/calling-go.mdx).
+
+## stackvm
+
+One small stack bytecode and its reference interpreter, compiled to native code two ways:
+
+- the default path uses the [backend module](./advanced/backend-module.mdx) directly (instruction selection, a choice of register allocator, machine code), without NyanJIT's IR;
+- `-frontend ir` translates the same bytecode through `ir.ProgramBuilder`, the [raw IR](./advanced/raw-ir.mdx) builder.
+
+```sh
+go run ./examples/stackvm                       # backend path, online register allocator
+go run ./examples/stackvm -alloc batch          # allocate whole functions at once
+go run ./examples/stackvm -frontend ir          # translate through raw IR
+go run ./examples/stackvm -S -arch riscv64      # print a listing for another target
+```
+
+Each program runs both compiled and interpreted, and the example fails if the results differ:
+
+```text
+squares[10] = 385 (interpreter: 385)
+deep[10] = 198 (interpreter: 198)
+quotient[10 3] = 3 (interpreter: 3)
+```
+
+## barriers
+
+Shows what the barrier guarantees mean on each target and which instruction each one becomes. It prints a table of the speculation barrier per architecture, lowers a hardened bounds-checked lookup, and runs a store-buffering litmus test with and without a full memory barrier:
+
+```sh
+go run ./examples/barriers
+go run ./examples/barriers -rounds 1000000
+```
+
+On arm64 the litmus test shows the effect directly: without the barrier both loads can observe 0 in a small fraction of rounds, and with it they never do. The example uses the lower-level `backend/machine` package, as an introduction to [Hardening](./compiler/hardening.mdx) and the [backend module](./advanced/backend-module.mdx).
+
+## vectors
+
+AXPY over `int16` slices (`y[i] += a*x[i]`) in eight 16-bit lanes, with a scalar loop for the last `len(x) % 8` elements. The kernel takes its slices through `SliceParam` views and loads and stores eight lanes at a time with `VLoad` and `VStore`. It is compiled twice, with `compile.VectorsAuto()` and `compile.VectorsOff()`, and the example checks that both give the same results:
+
+```go
+i16x8 := ir.Vec(8, 16)
+av := b.Splat(i16x8, a) // a in all eight lanes
+```
+
+```sh
+go run ./examples/vectors
+```
+
+It prints each vector operation's lowering class from `Report.VectorOperations()` (Native, Expanded, Split or Scalarized) and the host's vector instructions. With `VectorsOff` every operation is scalarized. See [SIMD](./builder/simd.mdx).
+
+## writebarrier
+
+Reverses a Go linked list in generated code while the collector runs, storing every pointer with `StorePointer` so that Go's write barrier applies. The Go side drops every reference except the list head, keeps the collector busy, and checks each node after every reversal. With `-plain` the same program stores with `Store64`, and the collector soon frees a node that is still on the list:
+
+```sh
+go run -tags nyanjit_go_write_barrier ./examples/writebarrier
+go run -tags nyanjit_go_write_barrier ./examples/writebarrier -plain
+```
+
+Lowering `StorePointer` needs the build tag, Linux on amd64 or arm64, and Go 1.26 or 1.27. Elsewhere the example prints the `compile.ErrUnsupported` error and exits. See [Go pointers](./advanced/go-pointers.mdx).
+
+## preemption
+
+A call-free spin loop in a scope marked `Enter(builder.AsyncSafe)`. Under `GOMAXPROCS(1)` another goroutine ticks, runs `runtime.GC` and finally sets the flag the loop waits for, which can only happen because the runtime preempts the generated loop. With `-control` the same loop without the mark runs in a child process and never returns:
+
+```sh
+go run ./examples/preemption
+go run ./examples/preemption -control
+```
+
+Async-safe scopes take effect on Go 1.26 and 1.27 only. See [Scopes](./builder/scopes.mdx#async-safe-scopes).
+
+## checkpoints
+
+Escapes from deep recursion in generated C code with `Checkpoint` and `Resume`. A function keeps its resume record in its own frame and calls a recursive walker. When the walker reaches an element it cannot divide by, it resumes the record from deep inside the recursion, and every frame in between disappears without returning. The key that scrambles the record comes from a per-process secret:
+
+```sh
+go run ./examples/checkpoints
+```
+
+See [Checkpoints](./advanced/checkpoints.mdx).
+
+## unwind
+
+Prints a compiled function's frame table interleaved with its listing, and the `.eh_frame` CIE and FDE instructions the table encodes to. The function is lowered with `ContextExternal`, so `-arch` selects any of the six targets:
+
+```sh
+go run ./examples/unwind
+go run ./examples/unwind -arch riscv64
+```
+
+See [Frame tables](./advanced/frame-tables.mdx).
+
+## Testing and benchmarks
+
+Most examples have tests that check their output (all but `add` and `scopes`), and `sha256` and `stackvm` also contain benchmarks:
+
+```sh
+go test ./examples/...
+go test -bench . ./examples/sha256
+```

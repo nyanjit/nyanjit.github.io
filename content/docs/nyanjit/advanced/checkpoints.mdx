@@ -1,0 +1,169 @@
+---
+title: Checkpoints and frame addresses
+description: Build setjmp, longjmp and coroutine-style context switches in generated code, and read return and frame addresses.
+---
+
+A **checkpoint** is a resume point, as `setjmp` is in C. `Checkpoint(record, key)` saves where the function is into a *resume record* and returns 0. A later `Resume(record, value, key)` returns from that checkpoint again, with `value`. `CheckpointStart(record, stackTop, entry, key)` fills a record for a function that has not started yet: resuming it calls `entry` on the stack below `stackTop`.
+
+One record type covers C's `setjmp` and `longjmp` and the `makecontext` and `swapcontext` family. These are the IR operations `OpCheckpoint`, `OpCheckpointStart` and `TermResume`; the [IR reference](../reference/ir/runtime-operations.mdx#checkpoints) has the full rules.
+
+| Builder method | Meaning |
+| --- | --- |
+| `Checkpoint(record, key) Value` | Fills the record and returns 0. After a `Resume` of the record, returns again with the resumed value. |
+| `CheckpointStart(record, stackTop, entry, key)` | Fills the record so a `Resume` calls the C function at `entry` on a fresh stack, with the resumed value as its one argument. |
+| `Resume(record, value, key)` | Ends the block. Transfers control to the record. Never falls through. |
+
+All operands are native-width values (`ParamNative`, `ConstNative`). `entry` is the address of a C function of one native-width argument that never returns.
+
+## A first example: setjmp and longjmp
+
+```go
+secret := new(uintptr) // a per-process secret, on the heap
+for *secret == 0 {
+	*secret = uintptr(rand.Uint64())
+}
+record := new([3]uintptr) // three native words
+
+b := nyanjit.NewBuilder()
+rec, value := b.ParamNative(), b.ParamNative()
+key := b.CastNative(b.Load64(b.ConstNative(uint64(uintptr(unsafe.Pointer(secret))))))
+r := b.Checkpoint(rec, key)
+again := b.NewLabel()
+b.Branch(b.CompareImmediate(r, ir.BranchNotEqual, 0), again)
+b.Resume(rec, value, key) // jumps back into Checkpoint, which now returns value
+b.Bind(again)
+b.Return(b.Add(r, b.ConstNative(1000)))
+program, err := b.Finish()
+if err != nil {
+	return err
+}
+code, err := nyanjit.Compile(program, compile.TargetSpec{}, compile.Func{
+	ABI:     abi.C,
+	Context: compile.ContextForeign,
+	Stack:   compile.StackPolicy{Practice: abi.StackPlatform, BytesAvailable: 4096},
+})
+if err != nil {
+	return err
+}
+defer code.Close()
+got, err := code.Call(uintptr(unsafe.Pointer(record)), 42)
+fmt.Println(got, err) // 1042 <nil>
+runtime.KeepAlive(record)
+runtime.KeepAlive(secret)
+```
+
+`Checkpoint` returns 0 the first time, so the branch is not taken and `Resume` jumps back with 42. `Checkpoint` then returns 42, the branch is taken, and the function returns 1042.
+
+## The record
+
+- **Layout.** Three native words, word-aligned, anywhere in memory the program owns: the resume PC, the stack pointer and a check word. That is 24 bytes on the 64-bit targets and 12 on 386. The contents are NyanJIT's and change between versions: do not read or write a record except through these operations.
+- **No other state.** The function that checkpoints saves every callee-saved register in its prologue and keeps its live values in its own frame, so the record holds nothing else.
+- **Memory.** A stack area, a heap object or global memory all work. In the example, the record lives on the Go heap and `runtime.KeepAlive` keeps it reachable while the code uses it.
+
+## The key
+
+Every checkpoint operation takes a key. The PC and the stack pointer are scrambled with it, and the check word covers both. `Resume` recomputes the check word and traps on a mismatch:
+
+| Architecture | Trap |
+| --- | --- |
+| amd64, 386 | `UD2` (SIGILL) |
+| arm64 | `BRK` (SIGTRAP) |
+| riscv64 | `EBREAK` (SIGTRAP) |
+| loong64 | `BREAK` (SIGTRAP) |
+| ppc64le | `TRAP` (SIGTRAP) |
+
+A record overwritten by a bug, or forged by an attacker who does not have the key, therefore stops the process instead of jumping to an arbitrary address.
+
+- The key is an operand your program supplies, such as a load of a per-process secret (from `getrandom`, for example).
+- A key that is a compile-time constant (an `OpConst`, a number or a symbol address) fails validation, because it would be the same in every run of an ahead-of-time binary. Loading it from a constant address is fine.
+- A `Checkpoint` and its `Resume` must use the same key.
+- A narrow key is rejected too: the key is a native-width value.
+
+## The resumed value
+
+`Resume` delivers its value as it is. C's rule that a `longjmp` of 0 returns 1 is the front end's to implement: a value of 0 returns 0, so the program must tell the two returns apart itself, for example by never resuming with 0.
+
+## Context switches with CheckpointStart
+
+`CheckpointStart` fills a record for a function that has not started. Resuming that record calls the entry function on a stack you supply, so two or more contexts can hand control to each other, like `swapcontext`.
+
+```go
+// side(v) runs on its own stack and resumes main with v+1.
+side := compileC(func(b *nyanjit.Builder) {
+	v := b.ParamNative()
+	b.Resume(b.ConstNative(recMain), b.Add(v, b.ConstNative(1)), key(b))
+})
+sideEntry, _ := side.EntryAddress()
+
+// main(stackTop) checkpoints. The first time through it starts side on the
+// fresh stack with 42; side resumes it, and Checkpoint returns 43.
+mainFn := compileC(func(b *nyanjit.Builder) {
+	stackTop := b.ParamNative()
+	r := b.Checkpoint(b.ConstNative(recMain), key(b))
+	again := b.NewLabel()
+	b.Branch(b.CompareImmediate(r, ir.BranchNotEqual, 0), again)
+	b.CheckpointStart(b.ConstNative(recSide), stackTop, b.ConstNative(uint64(sideEntry)), key(b))
+	b.Resume(b.ConstNative(recSide), b.ConstNative(42), key(b))
+	b.Bind(again)
+	b.Return(r)
+})
+got, _ := mainFn.Call(stackTop) // 43
+```
+
+Here `recMain` and `recSide` are the addresses of two resume records, `key(b)` loads the secret, `compileC` compiles a builder function with the foreign-context `compile.Func` shown earlier, and `stackTop` is the top of memory you allocated for `side`'s stack, for example with `execution.Scratch`.
+
+The stack for a `CheckpointStart` entry must be large enough for every function that runs on it (the `StackPolicy.BytesAvailable` of each). Put a `PROT_NONE` guard of at least 4 KiB directly below it. A frame above 4096 bytes probes the stack as it opens, which turns an overflow into a fault in the guard only when there is a guard.
+
+## Where checkpoints work
+
+Checkpoints lower in C-ABI functions of `ContextForeign` or `ContextExternal` that have a platform stack (`abi.StackPlatform`), on all six targets, at both tiers, hardened or not. Elsewhere `compile.Lower` returns `ErrUnsupported`. Goroutine stacks are excluded: the runtime moves them, and a goroutine can change threads.
+
+A program with a checkpoint never takes the SSA pipeline: at `TierOptimized` the baseline engine lowers it, scalarizing any vector operations, and its errors are final. `compile.Emitter` and the IR interpreter refuse checkpoints.
+
+## What it costs
+
+- The function that checkpoints saves every callee-saved register of the C convention in its prologue and restores them in its epilogues, since a `Resume` reaches it without the epilogues of the frames it skips. On ppc64le that includes CR2 to CR4, V20 to V31 and VRSAVE, as glibc's `setjmp` does.
+- It keeps no `Var` or constant pinned to a register.
+- It has a frame (on arm64 with the AAPCS64 frame record).
+- Each `Checkpoint` acts as a call that clobbers every register, so values that are live across it wait in stack slots that no other value reuses.
+- A [hardened](../compiler/hardening.mdx) function has a speculation barrier at each checkpoint's second return.
+
+The sequences are built in `backend/sequence` from five machine primitives that every target encodes (`OpStackPointer`, `OpSetStackPointer`, `OpLocalAddress`, `OpJumpRegister`, `OpTrap`); each target's `Sequences()` names its registers. See [the backend module](./backend-module.mdx).
+
+## The contract your program keeps
+
+A `Resume` is valid only while:
+
+- the frame of the function that executed the `Checkpoint` is live: it has not returned, and no tail call has replaced its frame;
+- it runs on the thread that filled the record;
+- the transfer crosses no Go frames, no `Code.Call` gateway, no cgo or system-stack transition and no signal frame, unless the program has already left them.
+
+Also:
+
+- `Var`s set after a `Checkpoint` have unspecified values after it returns a second time (C 7.13.2.1p3).
+- The floating-point control state, such as the rounding mode, is not restored, as with C's `setjmp`.
+- A `CheckpointStart` entry is a C function of one native-width argument that never returns.
+
+Breaking the contract is undefined behavior, as for an invalid address.
+
+## Return and frame addresses
+
+`ReturnAddress()` is the address the current function returns to. `FrameAddress()` is its canonical frame address (CFA, in DWARF's terms): the stack pointer at the call site just before the call instruction. A runtime that keeps its own unwind chain can compare a return address with its code ranges to tell its own callers from native ones.
+
+```go
+b := nyanjit.NewBuilder()
+ra, fa := b.ReturnAddress(), b.FrameAddress()
+b.Return(b.Sub(fa, ra))
+```
+
+| | `ReturnAddress` | `FrameAddress` |
+| --- | --- | --- |
+| Where it lowers | Every ABI and context | C-ABI functions of `ContextForeign` or `ContextExternal` with a platform stack, since goroutine stacks move |
+| Elsewhere | | `ErrUnsupported` |
+| Tiers and targets | Both tiers, all six targets | Both tiers, all six targets |
+
+Through the `Code.Call` gateway, `ReturnAddress` points into the gateway, and in Go-ABI code it is a Go return PC. Both operations are pure and touch no memory: an unused one is dropped, and every evaluation in one call gives the same value.
+
+Per target, the frame address is the stack pointer at entry on arm64, riscv64, loong64 and ppc64le, and the entry stack pointer plus one word on amd64 and 386, where the call pushed the return address (the word just below the frame address). It is the CFA that `Unit.FrameTable` describes: see [frame tables](./frame-tables.mdx).
+
+As with checkpoints, a program with one of these never takes the SSA pipeline, and `compile.Emitter` and the IR interpreter refuse them.

@@ -1,0 +1,71 @@
+---
+title: Integer operations
+description: Parameters, constants, arithmetic, bitwise operations, division, shifts and width changes.
+---
+
+In the tables below, `w` is the instruction's width: `Bits`, or 64 when `Bits == 0`. "Same width" means the operand's width must equal `w`. Arithmetic wraps modulo 2^w. All of these opcodes accept native-width operands where [Native values](./types.mdx#native-values) says so.
+
+## Parameters and constants
+
+| Opcode | Operands | Result | Semantics |
+|---|---|---|---|
+| `OpParam` | none | scalar `w` | The next entry parameter: the k-th `OpParam` in instruction order is parameter k. In a control program, every `OpParam` must be in the entry block's segment, that step's `Arity` counts them, and no edge may enter the entry block. Vector parameters are invalid. A 128-bit parameter is two consecutive 64-bit parameters, low first. |
+| `OpConst` | `Imm`, optional `Symbol` | scalar `w` | The constant `Imm`, which must fit in `w` bits. With `Symbol` set, the value is supplied at compile time from `compile.Func.Constants`, or when a template is linked. `ir.MathPi4Symbol` is provided by the compiler when unbound: this process's table, or in a `ContextExternal` function a copy embedded in its code, whose template then refuses a link-time binding for the symbol. |
+| `OpLabelParam` | `Imm` = parameter index | the label parameter's type | Parameter `Imm` of the label that begins this block (see [Label parameters](./control-flow.mdx#label-parameters)). `EntryReg` must be 0 or -1. |
+
+## Integer arithmetic and bitwise operations
+
+| Opcode | Operands | Semantics |
+|---|---|---|
+| `OpAdd`, `OpSub`, `OpMul` | `A`, `B` same width | `A+B`, `A-B` and the low `w` bits of `A*B`, modulo 2^w. |
+| `OpAnd`, `OpOr`, `OpXor` | `A`, `B` same width | Bitwise. |
+| `OpAddScaled` | `A`, `B` same width, `Imm` | `A + B*Imm` modulo 2^w. This is the canonical form of a multiply-and-add, so selection can use addressing modes. |
+| `OpMulHigh` | `A`, `B` same width | The upper `w` bits of the full unsigned 2w-bit product. |
+| `OpMulHighSigned` | `A`, `B` same width | The upper `w` bits of the full signed 2w-bit product. |
+| `OpCarryAdd` | `A`, `B` same width | 1 if the unsigned `A+B` overflows `w` bits, else 0, at width `w`. |
+| `OpBorrowSub` | `A`, `B` same width | 1 if `A < B` unsigned, else 0, at width `w`. |
+| `OpAddWithCarry` | `A`, `B`, `C` same width | `A + B + (C & 1)` modulo 2^w. Only the low bit of `C` is used. |
+| `OpSubWithBorrow` | `A`, `B`, `C` same width | `A - B - (C & 1)` modulo 2^w. |
+| `OpLeadingZeros`, `OpTrailingZeros` | `A` same width, `w <= 64` | The number of zero bits above the highest set bit, or below the lowest set bit. A zero operand gives `w`. |
+| `OpOnesCount` | `A` same width, `w <= 64` | The number of set bits of `A` (population count). A zero operand gives 0. Pure, and defined for every input. |
+| `OpSelect` | `A` any scalar; `B`, `C` same width | `B` if `A != 0`, else `C`. All three operands are evaluated. |
+| `OpDiv`, `OpDivSigned` | `A`, `B` same width, `Imm` = `DivisionSemantics` | `A/B`, unsigned or signed, truncated toward zero. |
+| `OpRem`, `OpRemSigned` | `A`, `B` same width, `Imm` = `DivisionSemantics` | The remainder of `A/B`, unsigned or signed. A signed remainder has `A`'s sign. |
+| `OpCompare` | `A`, `B` same width (`w <= 64`); `Imm` = `BranchCondition` | 1 if `A cond B`, else 0, at width `w`. Unsigned and equality conditions compare the `w`-bit patterns. Signed conditions treat them as `w`-bit two's complement, so the [register-image caveat](./predicates.mdx#comparison-width) of predicates does not apply. Pure, and never traps. |
+| `OpMinSigned`, `OpMinUnsigned`, `OpMaxSigned`, `OpMaxUnsigned` | `A`, `B` same width (`w <= 64`) | The signed or unsigned minimum or maximum. |
+
+`BranchCondition` values are listed under [Predicates](./predicates.mdx#conditions).
+
+### Division semantics
+
+For `OpDiv`, `OpDivSigned`, `OpRem` and `OpRemSigned`, `Imm` says what the division does for a zero divisor and for the signed `MIN / -1`, whose quotient does not fit.
+
+| `DivisionSemantics` | `x / 0` | `x % 0` | `MIN / -1` | `MIN % -1` |
+|---|---|---|---|---|
+| `DivisionZero` (0, the Builder's default) | 0 | `x` | `MIN` | 0 |
+| `DivisionAllOnes` (1) | all ones (`-1` signed) | `x` | `MIN` | 0 |
+| `DivisionUnchecked` (2) | unspecified, may trap | unspecified, may trap | unspecified, may trap | unspecified, may trap |
+
+`DivisionZero` gives arm64's results and `DivisionAllOnes` RISC-V's. Other targets add a guard.
+
+`DivisionUnchecked` emits the bare instruction. The front end promises a nonzero divisor and no signed `MIN / -1`, and x86 raises `SIGFPE` when the promise is broken.
+
+Division is defined at 8, 16, 32 and 64 bits. 128-bit values have none.
+
+## Shifts, rotations and width changes
+
+| Opcode | Operands | Semantics |
+|---|---|---|
+| `OpShiftLeft`, `OpShiftRight` | `A` same width, `Imm < w` | Logical shift by `Imm`. Validation rejects `Imm >= w` for scalars. |
+| `OpShiftRightArithmetic` | `A` same width, `Imm < w` | Shift right by `Imm`, filling with the sign bit (bit `w-1`). |
+| `OpRotateLeft`, `OpRotateRight` | `A` same width, `Imm < w` | Rotate by `Imm`. |
+| `OpShiftLeftBy`, `OpShiftRightBy` | `A` same width; `B` an unsigned scalar of at most 64 bits | Logical shift by `B`. Counts of `w` or more give 0. |
+| `OpShiftRightArithmeticBy` | as above | Counts of `w` or more fill every bit with the sign bit. |
+| `OpRotateLeftBy`, `OpRotateRightBy` | as above | Rotate by `B mod w`. |
+| `OpCastUnsigned` | `A` any scalar of at most 64 bits | Truncate, or zero-extend, to `w` bits. |
+| `OpSignExtend` | `A`; `Imm` of 8, 16 or 32, with `Imm <= w` and `Imm <=` width of `A` | Sign-extend the low `Imm` bits of `A` to `w` bits. The Builder's `SignExtend` emits `w == 64`, and its comparisons emit native `w`. |
+| `OpReverseBytes` | `A` same width, `w` of 16, 32 or 64 | `A` with its `w/8` bytes in reverse order. Pure. Targets without a byte-reverse instruction (riscv64 without Zbb) expand it to shifts and masks. |
+
+The Builder folds immediate counts of `w` or more before emitting IR: zero for logical shifts, `w-1` for arithmetic shifts, and `count mod w` for rotations.
+
+Vector forms of these opcodes accept counts of `LaneBits` or more (see [Vectors and masks](./vectors.mdx)).

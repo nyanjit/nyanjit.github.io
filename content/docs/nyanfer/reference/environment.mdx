@@ -1,0 +1,44 @@
+---
+title: Environment variables
+description: The environment variables that the nyanfer command, its tests and its benchmark targets read.
+---
+
+## Command
+
+| Variable | Effect |
+|---|---|
+| `NYANFER_MODEL` | Default checkpoint directory when `-model` is not given. |
+| `LD_LIBRARY_PATH` | Must let the loader find `libnvrtc` for CUDA runs. |
+| `CUDA_VISIBLE_DEVICES` | Standard CUDA variable. Choose which GPU appears as device 0. |
+
+## Qwen4 CUDA
+
+All are off unless set to `1`. See [Qwen4](../models/qwen4.mdx#opt-in-cuda-variables) for dependencies between them.
+
+| Variable | Effect |
+|---|---|
+| `QWEN4_PRELOAD` | Prepare all experts when the model opens. |
+| `QWEN4_NATIVE_NVFP4` | Tensor-core mixture of experts (SM120, SM121). |
+| `QWEN4_NATIVE_BF16` | Tensor-core BF16 projections. |
+| `QWEN4_SPLIT_K` | Split-K projections and larger prefill chunks. |
+| `QWEN4_WIDE_PREFILL` | 1,024-token prefill chunks. |
+| `QWEN4_CHUNK_DELTA` | Tensor-core DeltaNet for long prefill batches. |
+| `QWEN4_BF16_RESIDUALS` | BF16 residual streams. |
+
+## Tests and benchmarks
+
+| Variable | Used by |
+|---|---|
+| `SMOLLM2_DIR` | Integration and paired tests. Default `~/models/SmolLM2-135M`. |
+| `GEMMA4_DIR`, `NEMOTRON_DIR` | `make bench-gemma4-decode`, `bench-nemotron-decode` and the Nemotron CUDA targets. |
+| `LARGE_MODELS_DIR`, `LARGE_QKV_DIR` | Large-checkpoint and GPU projection benchmarks. |
+| `QWEN4_NVFP4_DIR`, `QWEN4_NVFP4_REPLAY`, `QWEN4_FIXTURE` | Qwen4 benchmarks and replay tests. |
+| `VLLM_PYTHON`, `VLLM_CUDA_PYTHON` | Interpreters for the vLLM CPU and CUDA references. |
+| `SGLANG_PYTHON` | Adds an SGLang reference to some projection benchmarks. |
+| `BENCH_PATTERN`, `BENCH_GOMAXPROCS` | Select tests and the Go worker count for `make bench`. |
+| `REQUIRE_PARITY=1` | Fail on throughput ratios below 0.90. |
+| `NYANFER_CHECKS`, `NYANFER_CPU`, `E2E_TARGET` | Select checks, CPU affinity and target for `make e2e`. |
+| `NYANFER_PROFILE=1` | Asks the paired SmolLM2 integration test to measure the CPU prefill components as well. |
+| `NEMOTRON_TENSOR_BF16`, `NEMOTRON_EXTENDED` | Options for the Nemotron engine check. |
+
+See [Verification](../guides/verification.mdx) and [Benchmarking](../guides/benchmarking.mdx).

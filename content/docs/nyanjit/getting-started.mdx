@@ -1,0 +1,234 @@
+---
+title: Getting started
+description: Install NyanJIT, build your first function with the Builder, compile it and call it from Go.
+---
+
+This page installs NyanJIT, generates a function that adds two numbers, runs it, and then looks at the machine code behind it.
+
+## Requirements
+
+- **Go 1.26 or newer.** The modules declare `go 1.26.0`. Go 1.26 and 1.27 are verified, including the managed-call path (see [Calling Go code](./builder/calling-go.mdx)). Other releases build, but without the features that depend on the Go runtime's internals.
+- **Linux on amd64 or arm64** to run generated code in your own process. The 386, riscv64, ppc64le and loong64 backends are experimental, and their code runs only on a host of that architecture. See [Platforms](./reference/platforms.mdx).
+- No C compiler. NyanJIT does not use cgo. In a `CGO_ENABLED=0` build, NyanJIT supplies the runtime's cgo hooks itself, so the binary is dynamically linked against `libc.so.6` and `libpthread.so.0`. See [Build tags](./reference/platforms.mdx#build-tags) for a static build.
+
+## Install
+
+NyanJIT is two modules in one repository: `github.com/nyanjit/nyanjit` and the toolkit module `github.com/nyanjit/nyanjit/backend`. You only import `backend` packages directly when you use [the backend module on its own](./advanced/backend-module.mdx) or need its types (such as `abi.C` below).
+
+<Callout type="warn" title="Not tagged yet">
+  NyanJIT has no tagged release. The root module requires `backend` through a `replace` directive, which Go ignores in dependencies, so `go get github.com/nyanjit/nyanjit` cannot resolve the dependency today. Use a local checkout until the modules are tagged.
+</Callout>
+
+Clone the repository next to your project and join the three modules in a Go workspace:
+
+```sh
+git clone https://github.com/nyanjit/nyanjit
+mkdir hello && cd hello
+go mod init example.com/hello
+go work init . ../nyanjit ../nyanjit/backend
+```
+
+The `go.work` file is local to your machine. A project that must build without it can instead add `replace` directives to its own `go.mod`, as [`examples/snake_termbox`](https://github.com/nyanjit/nyanjit/blob/main/examples/snake_termbox/go.mod) does:
+
+```text title="go.mod"
+require (
+	github.com/nyanjit/nyanjit v0.0.0
+	github.com/nyanjit/nyanjit/backend v0.0.0
+)
+
+replace (
+	github.com/nyanjit/nyanjit => ../nyanjit
+	github.com/nyanjit/nyanjit/backend => ../nyanjit/backend
+)
+```
+
+## Your first program
+
+Create `main.go`:
+
+```go title="main.go"
+package main
+
+import (
+	"fmt"
+	"log"
+
+	"github.com/nyanjit/nyanjit"
+	"github.com/nyanjit/nyanjit/backend/abi"
+	"github.com/nyanjit/nyanjit/compile"
+)
+
+func main() {
+	b := nyanjit.NewBuilder()
+	b.Return(b.Add(b.ParamNative(), b.ParamNative()))
+	program, err := b.Finish()
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	code, err := nyanjit.Compile(program, compile.TargetSpec{}, compile.Func{ABI: abi.C})
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer code.Close()
+
+	result, err := code.Call(20, 22)
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Println(result) // 42
+}
+```
+
+Run it:
+
+```sh
+go run .
+```
+
+```text
+42
+```
+
+## What each step does
+
+<Steps>
+<Step>
+
+### Build
+
+`nyanjit.NewBuilder()` creates a Builder. `ParamNative()` declares an entry parameter that is a machine word wide, `Add` adds two values, and `Return` ends the function with a result. Nothing is generated yet: the Builder only records values and control flow, independently of the target machine. If an operation is misused, the Builder remembers the first error and reports it from `Finish`.
+
+</Step>
+<Step>
+
+### Finish
+
+`Finish()` validates the function once and returns an immutable `*ir.SealedProgram`. A sealed program can be compiled any number of times, for any number of targets, from any number of goroutines. See [Sealed programs](./compiler/sealed-programs.mdx).
+
+</Step>
+<Step>
+
+### Compile
+
+`nyanjit.Compile(program, spec, f)` lowers the program and binds it into executable memory. It does three jobs: it resolves a `compile.Target` from the `compile.TargetSpec`, lowers the program with `compile.Lower`, and binds the resulting template. The three arguments mean:
+
+| Argument | Meaning |
+| --- | --- |
+| `program` | The sealed program from `Finish`, or any `ir.Input`. |
+| `compile.TargetSpec{}` | The target. The zero value selects the host architecture and its detected CPU features. See [Targets](./compiler/targets.mdx). |
+| `compile.Func{ABI: abi.C}` | How the function is entered. `abi.C` is the platform C calling convention. The other fields choose the call context, stack policy and hardening. See [ABI and architecture configuration](./builder/abi.mdx). |
+
+`Compile` returns an `*execution.Code`. It owns the executable mapping, so close it when you are done.
+
+</Step>
+<Step>
+
+### Call
+
+`code.Call(20, 22)` passes native ABI words (`uintptr`) and returns the first result word. It supplies the workspace the function needs for spills, and returns an error if the argument count does not match the entry. Calls on a closed `Code` return `execution.ErrClosed`.
+
+For floating point values, 64-bit values on 32-bit hosts, aggregate parameters and typed Go function values, see [Calling generated code from Go](./calling-from-go.mdx).
+
+</Step>
+</Steps>
+
+## A loop
+
+Variables carry state through loops and across branches. This function sums 1 through `n`:
+
+```go
+b := nyanjit.NewBuilder()
+n := b.ParamNative()
+acc, i := b.Var(b.ConstNative(0)), b.Var(n)
+loop, done := b.NewLabel(), b.NewLabel()
+b.Bind(loop)
+b.Branch(b.IsZero(b.Get(i)), done) // when i is zero, jump to done; otherwise fall through
+b.Set(acc, b.Add(b.Get(acc), b.Get(i)))
+b.Set(i, b.Sub(b.Get(i), b.ConstNative(1)))
+b.Jump(loop)
+b.Bind(done)
+b.Return(b.Get(acc))
+program, err := b.Finish()
+```
+
+Compiled and called as above, `code.Call(100)` returns `5050`. The [Builder guide](./builder/overview.mdx) explains labels, variables and scopes.
+
+## Look at the machine code
+
+Because a sealed program is independent of the target, you can lower it for any supported architecture and print the result, even one you cannot run:
+
+```go
+for _, arch := range []string{"amd64", "arm64"} {
+	target, err := compile.NewTarget(compile.TargetSpec{Architecture: arch})
+	if err != nil {
+		log.Fatal(err)
+	}
+	unit, err := compile.Lower(target, program, compile.Func{ABI: abi.C})
+	if err != nil {
+		log.Fatal(err)
+	}
+	listing, err := unit.Listing()
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Printf("%s:\n%s\n", arch, listing)
+}
+```
+
+For the loop above this prints:
+
+```text
+amd64:
+0000  mov R8D, 0x0
+0006  mov R9, RDI
+0009  .byte 0f 1f 80 00 00 00 00
+0010  cmp R9, 0
+0017  je 0x29
+001d  add R8, R9
+0020  sub R9, 1
+0024  jmp 0x10
+0029  mov RAX, R8
+002c  ret
+
+arm64:
+0000  movz X14, #0x0
+0004  mov X15, X0
+0008  .byte 1f 20 03 d5 1f 20 03 d5
+0010  cbz X15, 0x20
+0014  add X14, X14, X15
+0018  sub X15, X15, #1
+001c  b 0x10
+0020  mov X0, X14
+0024  ret
+```
+
+The `.byte` lines are nops that pad the loop header to a 16-byte boundary, which is the default. The listings use destination-first syntax; amd64 uses Intel syntax and arm64 prefixes immediates with `#`. Register choices and instruction sequences are the compiler's to decide and can change between releases. [Listings](./compiler/listings.mdx) explains the formats, and [Lowering](./compiler/lowering.mdx) shows how to ask for reports and encoded bytes.
+
+## Common errors
+
+| Error | Meaning |
+| --- | --- |
+| `*ir.ValidationError` from `Finish` (matches `compile.ErrInvalidFunction`) | The program is malformed: a label was never bound, a value was used outside its scope, or a use is not dominated by its definition. |
+| `compile.ErrBackendLimit` (with `*compile.LimitError` for numeric limits) | The function exceeds what the target can encode, for example too many entry parameters. |
+| `compile.ErrUnsupported` | The target or operation is not implemented. |
+| `execution.ErrUnsupported` | Native execution is not available on this operating system or architecture. |
+
+See [Symbols and errors](./compiler/symbols-and-errors.mdx) for the full list.
+
+## Next steps
+
+<Cards>
+  <Card title="Examples" href="/nyanjit/examples">
+    Run the programs in the repository.
+  </Card>
+  <Card title="Builder guide" href="/nyanjit/builder/overview">
+    Learn the Builder model in depth.
+  </Card>
+  <Card title="Calling generated code from Go" href="/nyanjit/calling-from-go">
+    Typed function values, floating point and aggregate parameters.
+  </Card>
+  <Card title="Compiler" href="/nyanjit/compiler/overview">
+    Targets, lowering and listings.
+  </Card>
+</Cards>
